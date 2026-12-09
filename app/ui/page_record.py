@@ -19,12 +19,18 @@ class RecordPage(tk.Frame):
         self._last_key = None
         self._saved_name = None
 
-        # 顶部：记录移动轨迹开关
+        # 顶部：记录移动轨迹 / 记录键盘操作 开关
         top = tk.Frame(self, bg=WHITE)
         top.pack(fill="x", padx=theme.px(PAD_X), pady=(theme.px(18), 0))
-        hint = tk.Label(top, text="记录移动轨迹", bg=WHITE,
-                        fg=theme.COLORS["text_muted"], font=theme.font(10))
-        hint.pack(side="right", padx=(0, theme.px(8)))
+        tk.Label(top, text="记录键盘操作", bg=WHITE,
+                 fg=theme.COLORS["text_muted"], font=theme.font(10)).pack(
+            side="right", padx=(0, theme.px(8)))
+        self.key_switch = ToggleSwitch(top, value=app.settings.get("record_keys", True),
+                                       command=self._on_key_switch)
+        self.key_switch.pack(side="right", padx=(0, theme.px(18)))
+        tk.Label(top, text="记录移动轨迹", bg=WHITE,
+                 fg=theme.COLORS["text_muted"], font=theme.font(10)).pack(
+            side="right", padx=(0, theme.px(8)))
         self.switch = ToggleSwitch(top, value=app.settings["record_moves"],
                                    command=self._on_switch)
         self.switch.pack(side="right")
@@ -54,6 +60,11 @@ class RecordPage(tk.Frame):
         self.app.settings["record_moves"] = value
         self.app.save_settings()
 
+    def _on_key_switch(self, value):
+        self.app.recorder.record_keys = value
+        self.app.settings["record_keys"] = value
+        self.app.save_settings()
+
     def _draw_icon(self, recording):
         self.icon.delete("all")
         color = theme.COLORS["accent"] if recording else ICON_COLOR
@@ -72,6 +83,7 @@ class RecordPage(tk.Frame):
         else:
             self.app.stop_other_engines(except_="record")
             recorder.record_moves = self.switch.value
+            recorder.record_keys = self.key_switch.value
             self._saved_name = None
             recorder.start()
         self.tick()
@@ -90,15 +102,18 @@ class RecordPage(tk.Frame):
         recorder = self.app.recorder
         recording = recorder.recording
         count = len(recorder.events)
-        key = (recording, count, self._saved_name)
+        key_count = sum(1 for e in recorder.events
+                        if e.get("type") == "key" and e.get("pressed"))
+        key = (recording, count, key_count, self._saved_name)
         if key == self._last_key:
             return
         self._last_key = key
         self._draw_icon(recording)
 
         if recording:
-            self.status.config(text="正在录制…  已记录 %d 个动作" % count,
-                               fg=theme.COLORS["accent"])
+            self.status.config(
+                text="正在录制…  已记录 %d 个动作（含 %d 次按键）" % (count, key_count),
+                fg=theme.COLORS["accent"])
         elif self._saved_name:
             self.status.config(
                 text="录制完成，已保存宏「%s」（共 %d 个动作）" % (self._saved_name, count),

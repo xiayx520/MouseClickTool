@@ -5,6 +5,7 @@ Tk 原生控件外观较朴素，这里统一用 Canvas 手绘，得到扁平、
 """
 
 import math
+import re
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -12,6 +13,9 @@ from . import theme
 
 WHITE = "#FFFFFF"
 _FONT_CACHE = {}
+
+# 文本拆分为可换行的片段：英文/数字连写作为一个整体，中文按单字拆分
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./\\:%@#&+=]+|\s|.", re.S)
 
 
 def ui_font(size=15, bold=False):
@@ -115,6 +119,18 @@ def icon_macro(canvas, cx, cy, size, color):
         (cx + 0.02 * s, cy - 0.1 * s),
     ]
     return _as_poly(canvas, pts, color)
+
+
+def icon_script(canvas, cx, cy, size, color):
+    """脚本图标（三条带圆点的命令积木）。"""
+    s = size
+    dot = max(1.5, theme.px(1.4))
+    for i, offset in enumerate((-0.34, 0.0, 0.34)):
+        y = cy + offset * s
+        r = theme.px(2.2)
+        canvas.create_oval(cx - 0.42 * s - r, y - r, cx - 0.42 * s + r, y + r,
+                           fill=color, outline="")
+        canvas.create_line(cx - 0.2 * s, y, cx + 0.44 * s, y, fill=color, width=dot)
 
 
 def icon_import(canvas, cx, cy, size, color):
@@ -386,7 +402,8 @@ class NavTab(tk.Canvas):
         text_w = ui_font(11, self._active).measure(self._text)
         icon_size = theme.px(17)
         icon_x = cx - text_w / 2 - theme.px(11)
-        drawer = {"click": icon_cursor, "record": icon_record, "macro": icon_macro}[self._kind]
+        drawer = {"click": icon_cursor, "record": icon_record, "macro": icon_macro,
+                  "script": icon_script}[self._kind]
         drawer(self, icon_x, self._ch / 2 - theme.px(1), icon_size, fg)
         self.create_text(cx + theme.px(8), self._ch / 2 - theme.px(1), text=self._text,
                          fill=fg, font=theme.font(11, self._active))
@@ -460,39 +477,134 @@ class ActionBar(tk.Canvas):
         """segments: 列表，元素为
         {"text": "..."} 普通文本，
         {"chip": "F8", "color": ..., "fg": ...} 高亮小标签。
+
+        文本过长时自动换行（最多两行），两行仍放不下才以省略号收尾，
+        保证内容尽量完整地展示在操作条内、不被两端裁切。
         """
         self.delete("seg")
-        font = ui_font(15, True)
-        chip_h = theme.px(34)
-        pad = theme.px(26)
-        gap = theme.px(14)
+        segs = [dict(s) for s in segments]
+        if not segs:
+            return
 
-        widths = []
-        total = 0
-        for seg in segments:
-            if "chip" in seg:
-                w = max(theme.px(46), font.measure(seg["chip"]) + pad)
-            else:
-                w = font.measure(seg["text"])
-            widths.append(w)
-            total += w
-        total += gap * max(0, len(segments) - 1)
+        pad = theme.px(22)
+        gap = theme.px(9)
+        avail = self._cw - 2 * pad
+        badge_w = 0
+        if self._badge:
+            badge_w = ui_font(9, True).measure(self._badge) + theme.px(22) + theme.px(10)
+        first_limit = max(theme.px(140), avail - badge_w)
 
-        x = (self._cw - total) / 2
-        cy = self._ch / 2
-        for seg, w in zip(segments, widths):
+        lines, font, overflow = [], None, True
+        results = []
+        for size in (12, 11, 10):
+            font = ui_font(size, True)
+            lines, overflow = self._wrap_items(segs, font, gap, first_limit, avail)
+            results.append((font, lines, overflow))
+            # 优先使用能单行完整展示的最大字号
+            if not overflow and len(lines) == 1:
+                break
+        one_line = [r for r in results if not r[2] and len(r[1]) == 1]
+        if one_line:
+            font, lines, overflow = one_line[0]
+        else:
+            fits = [r for r in results if not r[2]]
+            font, lines, overflow = fits[0] if fits else results[-1]
+        if overflow:
+            lines = self._ellipsize(lines, font, gap, first_limit, avail)
+
+        line_h = theme.px(24)
+        line_gap = theme.px(2)
+        block_h = len(lines) * line_h + (len(lines) - 1) * line_gap
+        y = (self._ch - block_h) / 2
+        for line in lines:
+            total = sum(item["w"] for item in line) + sum(
+                gap for item in line[1:] if item.get("lead_gap"))
+            x = (self._cw - total) / 2
+            cy = y + line_h / 2
+            for index, item in enumerate(line):
+                if index > 0 and item.get("lead_gap"):
+                    x += gap
+                self._draw_item(item, x, cy, item["w"], font)
+                x += item["w"]
+            y += line_h + line_gap
+
+    def _wrap_items(self, segs, font, gap, first_limit, limit):
+        """把 segments 拆成最多两行，返回 (行列表, 是否还有放不下的内容)。"""
+        items = []
+        first_seg = True
+        for seg in segs:
+            lead_gap = not first_seg
+            first_seg = False
             if "chip" in seg:
-                color = seg.get("color", theme.COLORS["accent"])
-                fg = seg.get("fg", WHITE)
-                draw_round_rect(self, x, cy - chip_h / 2, x + w, cy + chip_h / 2,
-                                theme.px(8), fill=color, outline="", tags="seg")
-                self.create_text(x + w / 2, cy, text=seg["chip"], fill=fg,
-                                 font=theme.font(15, True), tags="seg")
+                w = max(theme.px(38), font.measure(seg["chip"]) + theme.px(22))
+                items.append({"kind": "chip", "seg": seg, "w": w,
+                              "lead_gap": lead_gap})
             else:
-                self.create_text(x, cy, text=seg["text"], anchor="w",
-                                 fill=seg.get("color", theme.COLORS["text"]),
-                                 font=seg.get("font", theme.font(15, True)), tags="seg")
-            x += w + gap
+                for i, token in enumerate(_TOKEN_RE.findall(seg.get("text", ""))):
+                    items.append({"kind": "text", "seg": seg, "text": token,
+                                  "w": font.measure(token),
+                                  "lead_gap": lead_gap and i == 0})
+
+        lines = [[]]
+        used = 0
+        current_limit = first_limit
+        overflow = False
+        for item in items:
+            if item["kind"] == "text" and item["text"].isspace() and not lines[-1]:
+                continue
+            if not lines[-1]:
+                lines[-1].append(item)
+                used = item["w"]
+                continue
+            step = item["w"] + (gap if item.get("lead_gap") else 0)
+            if used + step <= current_limit:
+                lines[-1].append(item)
+                used += step
+            elif len(lines) < 2:
+                lines.append([item])
+                used = item["w"]
+                current_limit = limit
+            else:
+                overflow = True
+                break
+        return lines, overflow
+
+    def _ellipsize(self, lines, font, gap, first_limit, limit):
+        """两行仍放不下时，裁剪最后一行并以省略号收尾。"""
+        while len(lines) > 1 and not lines[-1]:
+            lines.pop()
+        if not lines:
+            return [[]]
+        last = lines[-1]
+        limit_w = limit if len(lines) > 1 else first_limit
+        ell_w = font.measure("…")
+
+        def line_width(line):
+            return sum(i["w"] for i in line) + sum(
+                gap for i in line[1:] if i.get("lead_gap"))
+
+        while last and line_width(last) + ell_w > limit_w:
+            last.pop()
+        while last and last[-1]["kind"] == "text" and last[-1]["text"].isspace():
+            last.pop()
+        last.append({"kind": "text",
+                     "seg": {"text": "…", "color": theme.COLORS["text"]},
+                     "text": "…", "w": ell_w, "lead_gap": False})
+        return lines
+
+    def _draw_item(self, item, x, cy, w, font):
+        seg = item["seg"]
+        if item["kind"] == "chip":
+            h = theme.px(28)
+            draw_round_rect(self, x, cy - h / 2, x + w, cy + h / 2, theme.px(7),
+                            fill=seg.get("color", theme.COLORS["accent"]),
+                            outline="", tags="seg")
+            self.create_text(x + w / 2, cy, text=seg["chip"], fill=seg.get("fg", WHITE),
+                             font=font, tags="seg")
+        else:
+            self.create_text(x, cy, text=item["text"], anchor="w",
+                             fill=seg.get("color", theme.COLORS["text"]),
+                             font=font, tags="seg")
 
     def set_badge(self, text):
         self._badge = text

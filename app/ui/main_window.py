@@ -1,6 +1,7 @@
 """主窗口：无边框窗口、顶部导航、页面切换、托盘与引擎调度。"""
 
 import queue
+import time
 import tkinter as tk
 from tkinter import messagebox
 
@@ -13,6 +14,7 @@ from ..widgets import IconButton, NavTab, big_mouse, draw_round_rect
 from .page_click import ClickPage
 from .page_macro import MacroPage
 from .page_record import RecordPage
+from .page_script import ScriptPage
 
 WIDTH, HEIGHT = 760, 580
 TOPBAR_H = 56
@@ -29,6 +31,8 @@ class App:
         self._drag_offset = None
         self._current_page = None
         self._status_text = None
+        self._last_error = ""
+        self._last_error_at = 0.0
 
         theme.enable_dpi_awareness()
         self.root = tk.Tk()
@@ -47,8 +51,11 @@ class App:
         self.clicker = ClickEngine(on_change=self._notify_state)
         self.recorder = MouseRecorder(on_change=self._notify_state)
         self.recorder.record_moves = self.settings["record_moves"]
+        self.recorder.record_keys = self.settings.get("record_keys", True)
+        self.recorder.ignore_key = str(self.settings.get("hotkey", "F8")).lower()
         self.clicker.configure(button=self.settings["click_button"])
-        self.player = MacroPlayer(on_change=self._notify_state)
+        self.player = MacroPlayer(on_change=self._notify_state,
+                                  on_error=self._notify_error)
         self.hotkeys = HotkeyManager(self._on_hotkey, self.settings["hotkey"])
         self.tray = None
 
@@ -122,10 +129,11 @@ class App:
 
         self.tabs = []
         for index, (text, kind) in enumerate(
-                (("鼠标连点", "click"), ("鼠标录制", "record"), ("鼠标宏", "macro"))):
+                (("鼠标连点", "click"), ("鼠标录制", "record"), ("鼠标宏", "macro"),
+                 ("脚本定制", "script"))):
             tab = NavTab(nav, text, kind,
                          command=lambda t, i=index: self._select(i))
-            tab.pack(side="left", padx=(theme.px(16) if index == 0 else theme.px(6), 0))
+            tab.pack(side="left", padx=(theme.px(14) if index == 0 else theme.px(6), 0))
             self.tabs.append(tab)
 
     def _build_pages(self):
@@ -135,7 +143,8 @@ class App:
         self.click_page = ClickPage(self.content, self)
         self.record_page = RecordPage(self.content, self)
         self.macro_page = MacroPage(self.content, self)
-        self.pages = [self.click_page, self.record_page, self.macro_page]
+        self.script_page = ScriptPage(self.content, self)
+        self.pages = [self.click_page, self.record_page, self.macro_page, self.script_page]
 
     def _select(self, index):
         if self._current_page is not None:
@@ -189,6 +198,9 @@ class App:
     def _notify_state(self):
         self.queue.put(("state", None))
 
+    def _notify_error(self, message):
+        self.queue.put(("error", message))
+
     def _on_hotkey(self):
         self.queue.put(("hotkey", None))
 
@@ -202,6 +214,7 @@ class App:
 
     def set_hotkey(self, name):
         self.hotkeys.set_hotkey(name)
+        self.recorder.ignore_key = str(name).lower()
 
     def hotkey_display(self):
         return self.settings.get("hotkey", "F8")
@@ -213,8 +226,8 @@ class App:
     def _poll(self):
         try:
             while True:
-                kind, _ = self.queue.get_nowait()
-                self._handle_event(kind)
+                kind, payload = self.queue.get_nowait()
+                self._handle_event(kind, payload)
         except queue.Empty:
             pass
         if self._current_page is not None:
@@ -222,7 +235,7 @@ class App:
         self._update_status()
         self.root.after(90, self._poll)
 
-    def _handle_event(self, kind):
+    def _handle_event(self, kind, payload=None):
         if kind == "quit":
             self.quit()
         elif kind == "show":
@@ -234,6 +247,19 @@ class App:
             self._show_window()
             self._select(0)
             self.click_page.handle_hotkey()
+        elif kind == "error":
+            self._show_error(payload)
+
+    def _show_error(self, message):
+        """显示脚本执行错误，同一错误短时间内只提示一次。"""
+        if not message:
+            return
+        now = time.time()
+        if message == self._last_error and now - self._last_error_at < 4.0:
+            return
+        self._last_error = message
+        self._last_error_at = now
+        messagebox.showerror("执行失败", message, parent=self.root)
 
     def _update_status(self):
         if self.clicker.running:

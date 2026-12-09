@@ -17,6 +17,7 @@ class HotkeyManager:
         self._target = _KEY_MAP.get(hotkey, keyboard.Key.f8)
         self._down = False
         self._listener = None
+        self.paused = False        # 录入按键时暂停，避免热键误触发
 
     def start(self):
         if self._listener is not None:
@@ -41,6 +42,8 @@ class HotkeyManager:
         return self._hotkey
 
     def _on_press(self, key):
+        if self.paused:
+            return
         if key == self._target and not self._down:
             self._down = True
             try:

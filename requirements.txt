@@ -1,4 +1,5 @@
 pynput>=1.7.6
 pystray>=0.19.5
 Pillow>=9.0.0
+numpy>=1.21
 pyinstaller>=5.0

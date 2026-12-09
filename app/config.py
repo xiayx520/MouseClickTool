@@ -12,6 +12,7 @@ APP_ID = "liandianqi"
 DATA_DIR = Path(os.path.expanduser("~")) / ".liandianqi"
 MACROS_FILE = DATA_DIR / "macros.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+TEMPLATES_DIR = DATA_DIR / "templates"      # 图像识别模板截图
 
 DEFAULT_SETTINGS = {
     "click_button": "left",     # left / middle / right
@@ -20,6 +21,7 @@ DEFAULT_SETTINGS = {
     "custom_unit": "秒/次",      # 自定义频率单位：秒/次 或 次/秒
     "hotkey": "F8",             # 启停全局热键
     "record_moves": True,       # 录制时是否记录移动轨迹
+    "record_keys": True,        # 录制时是否记录键盘操作
     "always_on_top": False,     # 窗口置顶
     "min_to_tray": True,        # 关闭窗口时最小化到托盘
 }
@@ -28,6 +30,41 @@ DEFAULT_SETTINGS = {
 def ensure_dir():
     """确保数据目录存在。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def templates_info():
+    """返回模板截图目录中的 (文件数, 总字节数)。"""
+    count = 0
+    size = 0
+    if TEMPLATES_DIR.exists():
+        for path in TEMPLATES_DIR.iterdir():
+            if not path.is_file():
+                continue
+            count += 1
+            try:
+                size += path.stat().st_size
+            except OSError:
+                pass
+    return count, size
+
+
+def clear_templates():
+    """删除模板截图目录下的全部文件，返回 (删除数量, 释放字节数)。"""
+    removed = 0
+    freed = 0
+    if not TEMPLATES_DIR.exists():
+        return removed, freed
+    for path in TEMPLATES_DIR.iterdir():
+        if not path.is_file():
+            continue
+        try:
+            size = path.stat().st_size
+            path.unlink()
+        except OSError:
+            continue
+        removed += 1
+        freed += size
+    return removed, freed
 
 
 def load_json(path, default):

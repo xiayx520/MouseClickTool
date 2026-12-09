@@ -3,7 +3,7 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 
-from .. import theme
+from .. import commands, theme
 from ..widgets import ActionBar, RoundedButton, ToolButton, big_record
 from .common import PAD_X, WHITE, make_combobox, make_scroll_area
 
@@ -14,11 +14,12 @@ ICON_COLOR = "#C9D6D0"
 
 HELP_TEXT = (
     "鼠标宏使用说明\n\n"
-    "1. 在「鼠标录制」页按 F8 录制一段鼠标操作，会自动保存为一条宏。\n"
+    "1. 在「鼠标录制」页按 F8 录制一段鼠标/键盘操作，会自动保存为一条宏。\n"
     "2. 在本页选中一条宏，按 F8 或点击「播放」即可回放。\n"
     "3. 通过「循环」下拉框可设置回放次数（或无限循环，按 F8 停止）。\n"
-    "4. 「导入 / 导出」用于在电脑之间分享宏文件（JSON 格式）。\n"
-    "5. 「定时」可在指定秒数后自动开始回放。"
+    "4. 点击「转脚本」可把录制的宏转换成可视化积木，在「脚本定制」页继续编辑。\n"
+    "5. 「导入 / 导出」用于在电脑之间分享宏文件（JSON 格式）。\n"
+    "6. 「定时」可在指定秒数后自动开始回放。"
 )
 
 
@@ -102,6 +103,28 @@ class MacroPage(tk.Frame):
                        width=theme.px(4))
         bar.pack(side="left", fill="y")
 
+        # 先放置右侧按钮区，确保按钮（尤其“删除”）始终完整可见，
+        # 不被左侧可伸缩的信息文本挤压裁切。
+        btns = tk.Frame(row, bg=bg)
+        btns.pack(side="right", padx=theme.px(10))
+        RoundedButton(btns, "播放", command=lambda m=macro: self._play(m),
+                      width=62, height=30, radius=7, canvas_bg=bg).pack(
+            side="left", padx=theme.px(4))
+        if macro.is_script:
+            RoundedButton(btns, "编辑脚本", command=lambda m=macro: self._edit_script(m),
+                          width=82, height=30, radius=7, bg=theme.COLORS["accent"],
+                          canvas_bg=bg).pack(side="left", padx=theme.px(4))
+        else:
+            RoundedButton(btns, "转脚本", command=lambda m=macro: self._to_script(m),
+                          width=74, height=30, radius=7, bg=theme.COLORS["accent"],
+                          canvas_bg=bg).pack(side="left", padx=theme.px(4))
+        RoundedButton(btns, "重命名", command=lambda m=macro: self._rename(m),
+                      width=74, height=30, radius=7, bg="#8FA79C",
+                      canvas_bg=bg).pack(side="left", padx=theme.px(4))
+        RoundedButton(btns, "删除", command=lambda m=macro: self._delete(m),
+                      width=62, height=30, radius=7, bg=theme.COLORS["danger"],
+                      canvas_bg=bg).pack(side="left", padx=theme.px(4))
+
         info = tk.Frame(row, bg=bg)
         info.pack(side="left", fill="both", expand=True, padx=theme.px(12), pady=theme.px(8))
         name = tk.Label(info, text=macro.name, bg=bg, fg=theme.COLORS["text"],
@@ -109,23 +132,11 @@ class MacroPage(tk.Frame):
         name.pack(anchor="w")
         meta = tk.Label(
             info,
-            text="时长 %s · %d 个动作 · 点击 %d 次 · 创建于 %s" % (
-                macro.duration_text(), macro.event_count, macro.click_count,
-                macro.created_text()),
+            text="[%s] 时长 %s · %d 个动作 · 点击 %d 次 · 创建于 %s" % (
+                macro.kind_label(), macro.duration_text(), macro.event_count,
+                macro.click_count, macro.created_text()),
             bg=bg, fg=theme.COLORS["text_muted"], font=theme.font(9), anchor="w")
         meta.pack(anchor="w")
-
-        btns = tk.Frame(row, bg=bg)
-        btns.pack(side="right", padx=theme.px(10))
-        RoundedButton(btns, "播放", command=lambda m=macro: self._play(m),
-                      width=62, height=30, radius=7, canvas_bg=bg).pack(
-            side="left", padx=theme.px(4))
-        RoundedButton(btns, "重命名", command=lambda m=macro: self._rename(m),
-                      width=74, height=30, radius=7, bg="#8FA79C",
-                      canvas_bg=bg).pack(side="left", padx=theme.px(4))
-        RoundedButton(btns, "删除", command=lambda m=macro: self._delete(m),
-                      width=62, height=30, radius=7, bg=theme.COLORS["danger"],
-                      canvas_bg=bg).pack(side="left", padx=theme.px(4))
 
         for widget in (row, bar, info, name, meta):
             widget.bind("<Button-1>", lambda e, m=macro: self._select(m.id))
@@ -161,6 +172,40 @@ class MacroPage(tk.Frame):
                                parent=self.app.root):
             self.app.store.remove(macro.id)
             self.reload()
+
+    def _to_script(self, macro):
+        """把录制的宏转换为可视化脚本命令。"""
+        if macro.is_script or not macro.events:
+            messagebox.showinfo("转脚本", "这条宏没有可转换的动作。", parent=self.app.root)
+            return
+        keep_moves = messagebox.askyesno(
+            "转脚本",
+            "是否保留鼠标移动轨迹？\n\n"
+            "选择「否」只保留点击 / 按键 / 滚轮等关键动作，脚本最简洁；\n"
+            "选择「是」会保留轨迹，但密集的移动点会自动精简，避免脚本过大卡顿。",
+            parent=self.app.root)
+        cmds = commands.events_to_commands(macro.events, keep_moves=keep_moves)
+        if not cmds:
+            messagebox.showinfo("转脚本", "没有转换出可用的命令。", parent=self.app.root)
+            return
+        script = self.app.store.add_script(macro.name + "（脚本）", cmds)
+        script_page = getattr(self.app, "script_page", None)
+        if script_page:
+            script_page.selected_id = script.id
+            script_page.selected_path = None
+        self.reload()
+        count = commands.count_commands(cmds)
+        if messagebox.askyesno(
+                "转脚本", "已生成脚本「%s」，共 %d 条命令。\n是否前往「脚本定制」页编辑？"
+                % (script.name, count), parent=self.app.root):
+            self.app._select(3)
+
+    def _edit_script(self, macro):
+        script_page = getattr(self.app, "script_page", None)
+        if script_page:
+            script_page.selected_id = macro.id
+            script_page.selected_path = None
+        self.app._select(3)
 
     def _import(self):
         path = filedialog.askopenfilename(

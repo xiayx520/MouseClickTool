@@ -9,14 +9,17 @@ from . import config
 
 @dataclass
 class Macro:
-    """一条鼠标宏。
+    """一条鼠标宏或自动化脚本。
 
-    events 中每个元素为:
+    kind == "record" 时使用 events（录制产物）:
         {"type": "move",  "t": ms, "x": int, "y": int}
         {"type": "click", "t": ms, "x": int, "y": int,
          "button": "left|right|middle", "pressed": bool}
         {"type": "scroll","t": ms, "x": int, "y": int, "dx": int, "dy": int}
+        {"type": "key",   "t": ms, "pressed": bool, "key_type": ..., ...}
     t 为相对录制起点的毫秒偏移。
+
+    kind == "script" 时使用 commands（积木命令树），见 commands.py。
     """
 
     id: str
@@ -24,27 +27,48 @@ class Macro:
     created: str
     duration: int
     events: list = field(default_factory=list)
+    commands: list = field(default_factory=list)
+    kind: str = "record"
 
     def to_dict(self):
         return asdict(self)
 
     @staticmethod
     def from_dict(data):
+        kind = data.get("kind", "record")
+        commands = list(data.get("commands", []))
+        if commands:
+            kind = "script"
         return Macro(
             id=data.get("id", uuid.uuid4().hex),
             name=data.get("name", "未命名"),
             created=data.get("created", ""),
             duration=int(data.get("duration", 0)),
             events=list(data.get("events", [])),
+            commands=commands,
+            kind=kind,
         )
 
     @property
+    def is_script(self):
+        return self.kind == "script"
+
+    @property
     def event_count(self):
+        if self.is_script:
+            from .commands import count_commands
+            return count_commands(self.commands)
         return len(self.events)
 
     @property
     def click_count(self):
+        if self.is_script:
+            return sum(1 for _p, c, _d in _walk_commands(self.commands)
+                       if c.get("type") in ("click", "image"))
         return sum(1 for e in self.events if e.get("type") == "click" and e.get("pressed"))
+
+    def kind_label(self):
+        return "脚本" if self.is_script else "录制"
 
     def duration_text(self):
         sec = self.duration / 1000.0
@@ -57,6 +81,11 @@ class Macro:
             return time.strftime("%Y-%m-%d %H:%M", time.strptime(self.created, "%Y-%m-%d %H:%M:%S"))
         except Exception:
             return self.created or "-"
+
+
+def _walk_commands(commands):
+    from .commands import flat_walk
+    return flat_walk(commands)
 
 
 class MacroStore:
@@ -85,6 +114,29 @@ class MacroStore:
         )
         self.macros.insert(0, macro)
         self.save()
+        return macro
+
+    def add_script(self, name, commands=None):
+        """新建一条脚本宏（积木命令）。"""
+        macro = Macro(
+            id=uuid.uuid4().hex[:12],
+            name=name,
+            created=time.strftime("%Y-%m-%d %H:%M:%S"),
+            duration=0,
+            events=[],
+            commands=commands or [],
+            kind="script",
+        )
+        self.macros.insert(0, macro)
+        self.save()
+        return macro
+
+    def update_script(self, macro_id, commands):
+        macro = self.get(macro_id)
+        if macro:
+            macro.commands = commands
+            macro.kind = "script"
+            self.save()
         return macro
 
     def get(self, macro_id):
