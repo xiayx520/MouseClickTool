@@ -38,6 +38,7 @@ HIDDEN_IMPORTS = [
     # 图像识别（numpy + Pillow）
     "numpy",
     "numpy.fft",
+    "numpy.core._multiarray_umath",
     "app.vision",
 ]
 
@@ -69,7 +70,7 @@ SPEC_TEMPLATE = '''# -*- mode: python ; coding: utf-8 -*-
 a = Analysis(
     [r"{main}"],
     pathex=[r"{root}"],
-    binaries=[],
+    binaries={binaries},
     datas=[],
     hiddenimports={hidden},
     hookspath=[],
@@ -129,10 +130,34 @@ def make_icon():
     print("图标已生成:", ICON)
 
 
+def numpy_binaries():
+    """收集 numpy.libs 下的运行库（OpenBLAS）。
+
+    PyInstaller 只扫描到 numpy 的 .pyd，却不会把 Anaconda numpy.libs 里的
+    OpenBLAS DLL 带进来，导致 exe 启动时报 _multiarray_umath DLL load failed。
+    这里显式把它打包到 exe 根目录。
+    """
+    result = []
+    try:
+        import numpy
+        numpy_dir = Path(numpy.__file__).resolve().parent
+        libs_dir = numpy_dir.parent / "numpy.libs"
+        if libs_dir.is_dir():
+            for dll in sorted(libs_dir.glob("*.dll")):
+                result.append((str(dll), "."))
+    except Exception as exc:
+        print("警告：未收集到 numpy 运行库:", exc)
+    return result
+
+
 def write_spec():
+    binaries = numpy_binaries()
+    if binaries:
+        print("已收集 numpy 运行库:", ", ".join(Path(src).name for src, _dst in binaries))
     text = SPEC_TEMPLATE.format(
         main=str(ROOT / "main.py"),
         root=str(ROOT),
+        binaries=binaries,
         hidden=HIDDEN_IMPORTS,
         excludes=EXCLUDES,
         drop_rules=DROP_RULES,

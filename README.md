@@ -40,17 +40,39 @@ python main.py --selftest
 
 ### 打包为 exe
 
+便携版（单个 exe，放在任意目录都能直接运行）：
+
 ```powershell
 python build_exe.py
 ```
 
-脚本会用 Pillow 生成程序图标，再通过 PyInstaller 打包为单文件：
+产物：
 
 ```
 dist/连点器.exe
 ```
 
-打包配置中排除了 Anaconda 环境牵连进来的 MKL、调试符号等冗余文件，产物约 22 MB。
+打包产物约 31 MB。
+
+安装包版（推荐给普通用户）：
+
+```powershell
+python build_installer.py
+```
+
+需要先执行一次 `build_exe.py`。产物：
+
+```
+dist/连点器安装程序.exe
+```
+
+这是一个独立的安装程序：
+
+- 默认安装到 `%LOCALAPPDATA%\Programs\连点器`，无需管理员权限；
+- 自动创建开始菜单快捷方式、桌面快捷方式（可勾选）和 Windows 卸载项；
+- 安装完成后可选择立即运行；
+- 卸载可通过 Windows「设置 → 应用」或开始菜单中的「卸载连点器」完成。
+- 安装包约 40 MB。
 
 ## 使用说明
 
@@ -160,7 +182,9 @@ JSON 采用「先写临时文件再替换」的原子写入方式，避免写入
 ```
 liandianqi/
 ├── main.py                  # 入口：启动图形界面 / --selftest 冒烟测试
-├── build_exe.py             # PyInstaller 打包脚本（生成图标并输出单文件 exe）
+├── build_exe.py             # PyInstaller 打包脚本（生成图标并输出单文件便携版 exe）
+├── build_installer.py       # 安装包构建脚本（生成 dist/连点器安装程序.exe）
+├── installer_app.py         # 安装程序本体（选择目录、快捷方式、卸载项）
 ├── requirements.txt         # 依赖列表
 ├── assets/
 │   └── app.ico              # 程序图标（打包时自动生成）
@@ -187,7 +211,8 @@ liandianqi/
 │       ├── window_bind.py   # 窗口绑定设置对话框
 │       └── common.py        # 通用 UI 辅助（滚动区域、表单标签等）
 └── dist/
-    └── 连点器.exe           # 打包产物（运行 build_exe.py 后生成）
+    ├── 连点器.exe           # 便携版（运行 build_exe.py 后生成）
+    └── 连点器安装程序.exe    # 安装包（运行 build_installer.py 后生成）
 ```
 
 ## 技术实现要点
