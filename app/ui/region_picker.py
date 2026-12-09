@@ -159,3 +159,169 @@ class RegionPicker:
         self._close()
         if self._on_cancel:
             self._on_cancel()
+
+
+class PointPicker:
+    """全屏取点工具：单击选择屏幕坐标，Esc 取消。"""
+
+    def __init__(self, master, on_done=None, on_cancel=None):
+        self._on_done = on_done
+        self._on_cancel = on_cancel
+        self._closed = False
+        self._origin = virtual_screen_rect()[:2]
+        vx, vy, vw, vh = virtual_screen_rect()
+
+        self.top = tk.Toplevel(master)
+        self.top.overrideredirect(True)
+        self.top.geometry("%dx%d+%d+%d" % (vw, vh, vx, vy))
+        self.top.attributes("-topmost", True)
+        try:
+            self.top.attributes("-alpha", 0.18)
+        except Exception:
+            pass
+        self.top.configure(bg="#0A0A0A")
+        self.top.bind("<Escape>", lambda e: self._cancel())
+
+        self.canvas = tk.Canvas(self.top, bg="#0A0A0A", highlightthickness=0, bd=0,
+                                cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_text(
+            vw // 2, 40, text="单击要拾取的位置；按 Esc 取消",
+            fill="#FFFFFF", font=("Microsoft YaHei UI", 16))
+        self._hline = self.canvas.create_line(0, 0, vw, 0, fill="#4FC08D")
+        self._vline = self.canvas.create_line(0, 0, 0, vh, fill="#4FC08D")
+        self._tip = self.canvas.create_text(0, 0, text="", anchor="nw",
+                                            fill="#FFFFFF",
+                                            font=("Microsoft YaHei UI", 10, "bold"))
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.top.update_idletasks()
+        try:
+            self.top.focus_force()
+            self.top.grab_set()
+        except tk.TclError:
+            pass
+
+    def _on_motion(self, event):
+        self.canvas.coords(self._hline, 0, event.y, self.canvas.winfo_width(), event.y)
+        self.canvas.coords(self._vline, event.x, 0, event.x, self.canvas.winfo_height())
+        sx = self._origin[0] + event.x
+        sy = self._origin[1] + event.y
+        self.canvas.coords(self._tip, event.x + 16, event.y + 16)
+        self.canvas.itemconfig(self._tip, text="(%d, %d)" % (sx, sy))
+
+    def _on_click(self, event):
+        sx = self._origin[0] + event.x
+        sy = self._origin[1] + event.y
+        self._close()
+        if self._on_done:
+            self._on_done(sx, sy)
+
+    def _close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.top.grab_release()
+        except Exception:
+            pass
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+    def _cancel(self):
+        self._close()
+        if self._on_cancel:
+            self._on_cancel()
+
+
+class RectPicker:
+    """框选屏幕矩形，成功后回调 on_done(left, top, right, bottom)（屏幕坐标）。"""
+
+    def __init__(self, master, on_done=None, on_cancel=None):
+        self._on_done = on_done
+        self._on_cancel = on_cancel
+        self._start = None
+        self._rect = None
+        self._closed = False
+        self._origin = virtual_screen_rect()[:2]
+        vx, vy, vw, vh = virtual_screen_rect()
+
+        self.top = tk.Toplevel(master)
+        self.top.overrideredirect(True)
+        self.top.geometry("%dx%d+%d+%d" % (vw, vh, vx, vy))
+        self.top.attributes("-topmost", True)
+        try:
+            self.top.attributes("-alpha", 0.30)
+        except Exception:
+            pass
+        self.top.configure(bg="#0A0A0A")
+        self.top.bind("<Escape>", lambda e: self._cancel())
+
+        self.canvas = tk.Canvas(self.top, bg="#0A0A0A", highlightthickness=0, bd=0,
+                                cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_text(
+            vw // 2, 40, text="按住鼠标左键框选搜索区域，松开完成；按 Esc 取消",
+            fill="#FFFFFF", font=("Microsoft YaHei UI", 16))
+        self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.top.update_idletasks()
+        try:
+            self.top.focus_force()
+            self.top.grab_set()
+        except tk.TclError:
+            pass
+
+    def _on_press(self, event):
+        self._start = (event.x, event.y)
+        if self._rect:
+            self.canvas.delete(self._rect)
+            self._rect = None
+
+    def _on_drag(self, event):
+        if not self._start:
+            return
+        x0, y0 = self._start
+        if self._rect:
+            self.canvas.coords(self._rect, x0, y0, event.x, event.y)
+        else:
+            self._rect = self.canvas.create_rectangle(
+                x0, y0, event.x, event.y, outline="#4FC08D", width=2,
+                fill="#4FC08D", stipple="gray25")
+
+    def _on_release(self, event):
+        if self._start is None:
+            return
+        x0, y0 = self._start
+        x1, y1 = event.x, event.y
+        self._start = None
+        left, right = sorted((x0, x1))
+        top, bottom = sorted((y0, y1))
+        if right - left < 4 or bottom - top < 4:
+            self._cancel()
+            return
+        ox, oy = self._origin
+        self._close()
+        if self._on_done:
+            self._on_done(ox + left, oy + top, ox + right, oy + bottom)
+
+    def _close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.top.grab_release()
+        except Exception:
+            pass
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+    def _cancel(self):
+        self._close()
+        if self._on_cancel:
+            self._on_cancel()

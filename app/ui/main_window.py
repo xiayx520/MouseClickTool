@@ -5,12 +5,13 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 
-from .. import config, theme
+from .. import config, theme, win_utils
 from ..engine import ClickEngine, MacroPlayer, MouseRecorder
 from ..hotkeys import HotkeyManager
 from ..models import MacroStore
 from ..tray import Tray
-from ..widgets import IconButton, NavTab, big_mouse, draw_round_rect
+from ..widgets import IconButton, NavTab, RoundedButton, big_mouse, draw_round_rect
+from .common import make_combobox
 from .page_click import ClickPage
 from .page_macro import MacroPage
 from .page_record import RecordPage
@@ -18,6 +19,7 @@ from .page_script import ScriptPage
 
 WIDTH, HEIGHT = 760, 580
 TOPBAR_H = 56
+SPEED_OPTIONS = ["0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"]
 
 
 class App:
@@ -26,6 +28,12 @@ class App:
     def __init__(self, selftest=False):
         self.selftest = selftest
         self.settings = config.load_settings()
+        if self.settings.get("stop_hotkey") == self.settings.get("hotkey"):
+            for name in ("F9", "F12", "F11", "F10"):
+                if name != self.settings.get("hotkey"):
+                    self.settings["stop_hotkey"] = name
+                    break
+            config.save_settings(self.settings)
         self.store = MacroStore()
         self.queue = queue.Queue()
         self._drag_offset = None
@@ -52,11 +60,14 @@ class App:
         self.recorder = MouseRecorder(on_change=self._notify_state)
         self.recorder.record_moves = self.settings["record_moves"]
         self.recorder.record_keys = self.settings.get("record_keys", True)
-        self.recorder.ignore_key = str(self.settings.get("hotkey", "F8")).lower()
+        self._update_ignore_keys()
         self.clicker.configure(button=self.settings["click_button"])
         self.player = MacroPlayer(on_change=self._notify_state,
                                   on_error=self._notify_error)
+        self.player.speed = float(self.settings.get("playback_speed", 1.0))
         self.hotkeys = HotkeyManager(self._on_hotkey, self.settings["hotkey"])
+        self.stop_hotkeys = HotkeyManager(self._on_stop_hotkey,
+                                          self.settings.get("stop_hotkey", "F9"))
         self.tray = None
 
         self._build_topbar()
@@ -66,6 +77,7 @@ class App:
 
         if not selftest:
             self.hotkeys.start()
+            self.stop_hotkeys.start()
             self.tray = Tray(on_show=self._tray_show,
                              on_toggle_click=self._tray_toggle_click,
                              on_quit=self._tray_quit)
@@ -115,6 +127,21 @@ class App:
         self.status_label = tk.Label(top, text="就绪", bg=theme.COLORS["primary"],
                                      fg="#EAF7F0", font=theme.font(10))
         self.status_label.pack(side="right", padx=theme.px(14))
+
+        # 回放速度与暂停控制
+        self.pause_btn = RoundedButton(top, "暂停", command=self._toggle_pause,
+                                       width=52, height=26, radius=7,
+                                       bg="#FFFFFF", fg=theme.COLORS["primary"],
+                                       canvas_bg=theme.COLORS["primary"])
+        self.pause_btn.pack(side="right", padx=(theme.px(4), theme.px(8)),
+                            pady=theme.px(15))
+        self.pause_btn.set_enabled(False)
+        self.speed_box = make_combobox(top, SPEED_OPTIONS, width=5, font_size=9)
+        self.speed_box.set("%gx" % float(self.settings.get("playback_speed", 1.0)))
+        self.speed_box.pack(side="right", pady=theme.px(15))
+        self.speed_box.bind("<<ComboboxSelected>>", lambda e: self._on_speed_change())
+        tk.Label(top, text="速度", bg=theme.COLORS["primary"], fg="#EAF7F0",
+                 font=theme.font(9)).pack(side="right", padx=(0, theme.px(4)))
         self.pin_btn.set_active(bool(self.settings.get("always_on_top")))
 
         # 拖动窗口
@@ -204,6 +231,15 @@ class App:
     def _on_hotkey(self):
         self.queue.put(("hotkey", None))
 
+    def _on_stop_hotkey(self):
+        self.queue.put(("stop_all", None))
+
+    def stop_all(self):
+        """急停：停止连点、录制和回放。"""
+        self.clicker.stop()
+        self.recorder.stop()
+        self.player.stop()
+
     def stop_other_engines(self, except_):
         if except_ != "click" and self.clicker.running:
             self.clicker.stop()
@@ -214,13 +250,87 @@ class App:
 
     def set_hotkey(self, name):
         self.hotkeys.set_hotkey(name)
-        self.recorder.ignore_key = str(name).lower()
+        self._update_ignore_keys(hotkey=name)
+
+    def set_stop_hotkey(self, name):
+        self.stop_hotkeys.set_hotkey(name)
+        self._update_ignore_keys(stop=name)
+
+    def _update_ignore_keys(self, hotkey=None, stop=None):
+        hotkey = hotkey or self.settings.get("hotkey", "F8")
+        stop = stop or self.settings.get("stop_hotkey", "F9")
+        self.recorder.ignore_keys = {str(hotkey).lower(), str(stop).lower()}
 
     def hotkey_display(self):
         return self.settings.get("hotkey", "F8")
 
+    def stop_hotkey_display(self):
+        return self.settings.get("stop_hotkey", "F9")
+
     def save_settings(self):
         config.save_settings(self.settings)
+
+    def _toggle_pause(self):
+        if self.player.running:
+            self.player.toggle_pause()
+            self._update_status()
+
+    def _on_speed_change(self):
+        try:
+            value = float(str(self.speed_box.get()).lower().rstrip("x"))
+        except (TypeError, ValueError):
+            value = 1.0
+        value = max(0.5, min(2.0, value))
+        self.player.speed = value
+        self.settings["playback_speed"] = value
+        self.save_settings()
+
+    # ------------------------------------------------------------ 窗口绑定
+    def current_window_info(self):
+        """返回当前绑定窗口的 (标题, 客户区左上角)，未启用或找不到时返回 None。"""
+        if not self.settings.get("bind_window"):
+            return None
+        title = str(self.settings.get("window_title", "")).strip()
+        if not title:
+            return None
+        hwnd = win_utils.find_window(title)
+        if not hwnd:
+            return None
+        origin = win_utils.client_origin(hwnd)
+        if origin is None:
+            return None
+        return {"title": title, "x": origin[0], "y": origin[1]}
+
+    def window_info_for_save(self):
+        info = self.current_window_info()
+        if not info:
+            return {}
+        return {"window_title": info["title"],
+                "window_x": info["x"], "window_y": info["y"]}
+
+    def build_binding(self, macro):
+        """为一次回放计算窗口偏移；未启用窗口绑定时返回 None。"""
+        if not self.settings.get("bind_window"):
+            return None
+        title = str(self.settings.get("window_title", "")).strip()
+        if not title:
+            raise RuntimeError("已启用窗口绑定，但还没有选择目标窗口。")
+        hwnd = win_utils.find_window(title)
+        if not hwnd:
+            raise RuntimeError("未找到绑定的目标窗口「%s」，请重新选择窗口。" % title)
+        origin = win_utils.client_origin(hwnd)
+        if origin is None:
+            raise RuntimeError("目标窗口「%s」当前已最小化，无法定位。" % title)
+        if macro.window_title != title:
+            # 首次绑定该宏/脚本，或目标窗口已变更：以当前位置作为坐标基准
+            macro.window_title = title
+            macro.window_x, macro.window_y = origin
+            self.store.save()
+        dx = origin[0] - int(macro.window_x)
+        dy = origin[1] - int(macro.window_y)
+        return {"hwnd": hwnd, "title": title, "dx": dx, "dy": dy,
+                "require_foreground": bool(
+                    self.settings.get("window_require_foreground", True))}
 
     # ------------------------------------------------------------ 事件循环
     def _poll(self):
@@ -249,6 +359,8 @@ class App:
             self.click_page.handle_hotkey()
         elif kind == "error":
             self._show_error(payload)
+        elif kind == "stop_all":
+            self.stop_all()
 
     def _show_error(self, message):
         """显示脚本执行错误，同一错误短时间内只提示一次。"""
@@ -263,13 +375,27 @@ class App:
 
     def _update_status(self):
         if self.clicker.running:
-            text = "连点中 · 已点击 %d 次" % self.clicker.click_count
+            if self.clicker.countdown > 0:
+                text = "倒计时 %.1f 秒后开始连点" % self.clicker.countdown
+            elif self.clicker.limit:
+                text = "连点中 · 已点击 %d / %d 次" % (
+                    self.clicker.click_count, self.clicker.limit)
+            else:
+                text = "连点中 · 已点击 %d 次" % self.clicker.click_count
         elif self.recorder.recording:
             text = "录制中 · 已记录 %d 个动作" % len(self.recorder.events)
         elif self.player.running:
-            text = "回放中 · %s" % self.player.current_name
+            if getattr(self.player, "waiting_window", False):
+                text = "等待目标窗口激活…"
+            elif getattr(self.player, "paused", False):
+                text = "已暂停 · %s" % self.player.current_name
+            else:
+                text = "回放中 · %s" % self.player.current_name
         else:
             text = "就绪"
+        self.pause_btn.set_enabled(self.player.running)
+        self.pause_btn.set_text("继续" if self.player.running and self.player.paused
+                                else "暂停")
         if text != self._status_text:
             self._status_text = text
             self.status_label.config(text=text)
@@ -281,6 +407,7 @@ class App:
             self.recorder.stop()
             self.player.stop()
             self.hotkeys.stop()
+            self.stop_hotkeys.stop()
             if self.tray:
                 self.tray.stop()
         except Exception:

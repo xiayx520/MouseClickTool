@@ -58,6 +58,8 @@ COMMAND_SPECS = {
     ]},
     "image": {"label": "图像识别点击", "icon": "image", "fields": [
         {"key": "image", "label": "模板截图", "kind": "image", "default": ""},
+        {"key": "region", "label": "搜索区域", "kind": "region", "default": "",
+         "hint": "留空为全屏；框选的区域不能小于模板，否则无法匹配"},
         {"key": "threshold", "label": "相似度", "kind": "float", "default": 0.9,
          "hint": "0.5 ~ 1.0，越大越严格"},
         {"key": "action", "label": "动作", "kind": "choice", "default": "click",
@@ -79,6 +81,8 @@ COMMAND_SPECS = {
     ]},
     "if": {"label": "条件判断", "icon": "if", "container": True, "fields": [
         {"key": "image", "label": "模板截图", "kind": "image", "default": ""},
+        {"key": "region", "label": "搜索区域", "kind": "region", "default": "",
+         "hint": "留空为全屏；框选的区域不能小于模板，否则无法匹配"},
         {"key": "threshold", "label": "相似度", "kind": "float", "default": 0.9,
          "hint": "屏幕上能找到该图则条件成立"},
     ]},
@@ -130,7 +134,9 @@ def describe(cmd):
     if t == "image":
         name = _basename(cmd.get("image", ""))
         act = "点击" if cmd.get("action", "click") == "click" else "移动到"
-        return "识别「%s」并%s（相似度 %s）" % (name, act, cmd.get("threshold", 0.9))
+        scope = "，限定区域" if cmd.get("region") else ""
+        return "识别「%s」并%s（相似度 %s%s）" % (
+            name, act, cmd.get("threshold", 0.9), scope)
     if t == "run":
         text = "%s %s" % (_basename(cmd.get("path", "")), cmd.get("args", ""))
         return "启动「%s」" % text.strip()
@@ -140,7 +146,8 @@ def describe(cmd):
         return "%s（含 %d 条子命令）" % (text, len(cmd.get("children", [])))
     if t == "if":
         name = _basename(cmd.get("image", ""))
-        return "如果屏幕出现「%s」则执行…" % name
+        scope = "（限定区域）" if cmd.get("region") else ""
+        return "如果屏幕出现「%s」则执行…%s" % (name, scope)
     return t or "未知命令"
 
 

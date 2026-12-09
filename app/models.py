@@ -29,6 +29,9 @@ class Macro:
     events: list = field(default_factory=list)
     commands: list = field(default_factory=list)
     kind: str = "record"
+    window_title: str = ""
+    window_x: int = 0
+    window_y: int = 0
 
     def to_dict(self):
         return asdict(self)
@@ -47,6 +50,9 @@ class Macro:
             events=list(data.get("events", [])),
             commands=commands,
             kind=kind,
+            window_title=str(data.get("window_title", "")),
+            window_x=int(data.get("window_x", 0)),
+            window_y=int(data.get("window_y", 0)),
         )
 
     @property
@@ -104,19 +110,22 @@ class MacroStore:
         config.save_json(config.MACROS_FILE, {"macros": [m.to_dict() for m in self.macros]})
 
     # ------------------------------------------------------------ 操作
-    def add(self, name, events, duration):
+    def add(self, name, events, duration, window_title="", window_x=0, window_y=0):
         macro = Macro(
             id=uuid.uuid4().hex[:12],
             name=name,
             created=time.strftime("%Y-%m-%d %H:%M:%S"),
             duration=duration,
             events=events,
+            window_title=window_title,
+            window_x=int(window_x),
+            window_y=int(window_y),
         )
         self.macros.insert(0, macro)
         self.save()
         return macro
 
-    def add_script(self, name, commands=None):
+    def add_script(self, name, commands=None, window_title="", window_x=0, window_y=0):
         """新建一条脚本宏（积木命令）。"""
         macro = Macro(
             id=uuid.uuid4().hex[:12],
@@ -126,6 +135,9 @@ class MacroStore:
             events=[],
             commands=commands or [],
             kind="script",
+            window_title=window_title,
+            window_x=int(window_x),
+            window_y=int(window_y),
         )
         self.macros.insert(0, macro)
         self.save()

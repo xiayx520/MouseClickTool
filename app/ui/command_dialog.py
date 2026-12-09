@@ -3,14 +3,16 @@
 import os
 import queue
 import shutil
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from PIL import Image
 from pynput import keyboard
 
-from .. import commands, config, theme
+from .. import commands, config, theme, vision
 from ..engine import SPECIAL_KEYS
-from .region_picker import RegionPicker
+from .region_picker import PointPicker, RectPicker, RegionPicker
 
 LABEL_W = 12
 
@@ -59,6 +61,7 @@ class CommandDialog:
         self.containers = containers or []
         self.allow_container = allow_container
         self._getters = {}
+        self._field_vars = {}
         # 按键录入状态
         self._capturing = False
         self._capture_listener = None
@@ -127,9 +130,18 @@ class CommandDialog:
 
         if kind in ("int", "float"):
             var = tk.StringVar(value=str(value))
+            self._field_vars[key] = var
+            fields = commands.COMMAND_SPECS[self.cmd["type"]]["fields"]
+            has_y = any(f["key"] == "y" for f in fields)
             entry = tk.Entry(parent, textvariable=var, width=28, font=theme.font(10),
                              relief="solid", bd=1)
-            entry.grid(row=row, column=1, columnspan=2, sticky="we", pady=theme.px(6))
+            if key == "x" and has_y:
+                entry.grid(row=row, column=1, sticky="we", pady=theme.px(6))
+                self._small_button(parent, "拾取坐标", self._pick_point).grid(
+                    row=row, column=2, padx=(theme.px(6), 0))
+            else:
+                entry.grid(row=row, column=1, columnspan=2, sticky="we",
+                           pady=theme.px(6))
             self._getters[key] = (lambda v=var, k=kind: self._to_number(v.get(), k))
 
         elif kind in ("text", "file"):
@@ -169,6 +181,7 @@ class CommandDialog:
 
         elif kind == "image":
             var = tk.StringVar(value=str(value))
+            self._field_vars[key] = var
             entry = tk.Entry(parent, textvariable=var, width=16, font=theme.font(10),
                              relief="solid", bd=1, state="readonly",
                              readonlybackground="#F4F7F5")
@@ -178,6 +191,23 @@ class CommandDialog:
             self._small_button(holder, "选文件", lambda v=var: self._pick_image(v)).pack(
                 side="left")
             self._small_button(holder, "截屏", lambda v=var: self._capture(v)).pack(
+                side="left", padx=(theme.px(4), 0))
+            self._small_button(holder, "测试", lambda v=var: self._test_match(v)).pack(
+                side="left", padx=(theme.px(4), 0))
+            self._getters[key] = (lambda v=var: v.get().strip())
+
+        elif kind == "region":
+            var = tk.StringVar(value=str(value))
+            self._field_vars[key] = var
+            entry = tk.Entry(parent, textvariable=var, width=16, font=theme.font(10),
+                             relief="solid", bd=1, state="readonly",
+                             readonlybackground="#F4F7F5")
+            entry.grid(row=row, column=1, sticky="we", pady=theme.px(6))
+            holder = tk.Frame(parent, bg="#FFFFFF")
+            holder.grid(row=row, column=2, padx=(theme.px(6), 0))
+            self._small_button(holder, "框选", lambda v=var: self._pick_region(v)).pack(
+                side="left")
+            self._small_button(holder, "清除", lambda v=var: v.set("")).pack(
                 side="left", padx=(theme.px(4), 0))
             self._getters[key] = (lambda v=var: v.get().strip())
 
@@ -308,10 +338,11 @@ class CommandDialog:
         self._capture_var = None
 
     def _pause_hotkeys(self, paused):
-        try:
-            self.app.hotkeys.paused = paused
-        except Exception:
-            pass
+        for name in ("hotkeys", "stop_hotkeys"):
+            try:
+                getattr(self.app, name).paused = paused
+            except Exception:
+                pass
 
     def _on_return(self, event):
         if self._capturing:
@@ -350,6 +381,160 @@ class CommandDialog:
             parent=self.top)
         if path:
             var.set(self._import_template(path))
+
+    def _pick_point(self):
+        """隐藏对话框，让用户单击屏幕拾取 X/Y 坐标。"""
+        x_var = self._field_vars.get("x")
+        y_var = self._field_vars.get("y")
+        if x_var is None or y_var is None:
+            return
+        self.top.withdraw()
+        try:
+            PointPicker(self.app.root,
+                        on_done=lambda x, y: self._after_pick_point(x_var, y_var, x, y),
+                        on_cancel=self._restore)
+        except Exception as exc:
+            self._restore()
+            messagebox.showerror("拾取坐标", "无法启动取点工具：%s" % exc, parent=self.top)
+
+    def _after_pick_point(self, x_var, y_var, x, y):
+        x_var.set(str(x))
+        y_var.set(str(y))
+        self._restore()
+
+    def _pick_region(self, var):
+        """隐藏对话框，让用户框选找图搜索区域。"""
+        self.top.withdraw()
+        try:
+            RectPicker(self.app.root,
+                       on_done=lambda l, t, r, b: self._after_pick_region(var, l, t, r, b),
+                       on_cancel=self._restore)
+        except Exception as exc:
+            self._restore()
+            messagebox.showerror("搜索区域", "无法启动框选工具：%s" % exc, parent=self.top)
+
+    def _after_pick_region(self, var, left, top, right, bottom):
+        width, height = right - left, bottom - top
+        var.set("%d,%d,%d,%d" % (left, top, right, bottom))
+        self._restore()
+        image_var = self._field_vars.get("image")
+        path = image_var.get().strip() if image_var is not None else ""
+        if not path:
+            return
+        try:
+            with Image.open(path) as image:
+                template_w, template_h = image.size
+        except Exception:
+            return
+        if width < template_w or height < template_h:
+            if messagebox.askyesno(
+                    "搜索区域",
+                    "所选区域 %d×%d 比模板 %d×%d 小，区域内放不下模板，匹配会失败。\n\n"
+                    "是否清除搜索区域，改为全屏搜索？"
+                    % (width, height, template_w, template_h), parent=self.top):
+                var.set("")
+
+    def _read_region(self):
+        region_var = self._field_vars.get("region")
+        text = region_var.get().strip() if region_var is not None else ""
+        if not text:
+            return "", None
+        return text, vision.parse_region(text)
+
+    def _read_threshold(self):
+        threshold_var = self._field_vars.get("threshold")
+        if threshold_var is not None:
+            try:
+                return float(threshold_var.get())
+            except (TypeError, ValueError):
+                pass
+        return 0.9
+
+    @staticmethod
+    def _match_result_text(hit, threshold, prefix=""):
+        x, y, score = hit
+        return ("%s相似度：%.3f（阈值 %.2f）\n匹配位置：(%d, %d)\n结果：%s"
+                % (prefix, score, threshold, x, y,
+                   "找到目标" if score >= threshold else "未达到阈值"))
+
+    def _test_match(self, var):
+        """立即在屏幕上测试模板匹配，显示相似度与命中位置。"""
+        path = var.get().strip()
+        if not path:
+            messagebox.showinfo("测试匹配", "请先选择模板截图。", parent=self.top)
+            return
+        region_text, region = self._read_region()
+        if region_text and region is None:
+            messagebox.showwarning("测试匹配", "搜索区域格式不正确，请重新框选。",
+                                   parent=self.top)
+            return
+        threshold = self._read_threshold()
+
+        # 先隐藏对话框再截屏，避免对话框本身遮挡要识别的目标
+        self.top.withdraw()
+        self.top.update_idletasks()
+        self.top.update()
+        time.sleep(0.15)
+        try:
+            screen = vision.grab_screen()
+            template = vision.load_template(path)
+        except Exception as exc:
+            self._restore()
+            messagebox.showerror("测试匹配", "无法截屏或读取模板：%s" % exc,
+                                 parent=self.top)
+            return
+        self._restore()
+
+        template_h, template_w = template.shape[:2]
+        if region is not None:
+            region_w = region[2] - region[0]
+            region_h = region[3] - region[1]
+            if region_w < template_w or region_h < template_h:
+                if not messagebox.askyesno(
+                        "测试匹配",
+                        "搜索区域 %d×%d 小于模板 %d×%d，区域内放不下模板，"
+                        "无法匹配。\n\n是否清除搜索区域，改为全屏查找？"
+                        % (region_w, region_h, template_w, template_h),
+                        parent=self.top):
+                    return
+                region_var = self._field_vars.get("region")
+                if region_var is not None:
+                    region_var.set("")
+                region = None
+
+        hit = vision.match_template(screen, template, threshold=None, region=region)
+        if hit is None:
+            messagebox.showinfo("测试匹配", "模板图片无效或尺寸异常，无法匹配。",
+                                parent=self.top)
+            return
+        x, y, score = hit
+        if score >= threshold:
+            messagebox.showinfo("测试匹配", self._match_result_text(hit, threshold),
+                                parent=self.top)
+            return
+
+        # 区域搜索未达标时，再全屏找一次，判断模板是否在搜索区域之外
+        full_hit = vision.match_template(screen, template, threshold=None, region=None)
+        if (region is not None and full_hit is not None
+                and full_hit[2] >= threshold and full_hit[2] > score + 0.02):
+            fx, fy, fscore = full_hit
+            if messagebox.askyesno(
+                    "测试匹配",
+                    "搜索区域内未找到（最佳相似度 %.3f）。\n"
+                    "但在全屏位置 (%d, %d) 找到目标（相似度 %.3f）。\n\n"
+                    "是否清除搜索区域，改为全屏搜索？"
+                    % (score, fx, fy, fscore), parent=self.top):
+                region_var = self._field_vars.get("region")
+                if region_var is not None:
+                    region_var.set("")
+                messagebox.showinfo(
+                    "测试匹配",
+                    self._match_result_text(full_hit, threshold,
+                                            "已清除搜索区域。\n"),
+                    parent=self.top)
+            return
+        messagebox.showinfo("测试匹配", self._match_result_text(hit, threshold),
+                            parent=self.top)
 
     def _capture(self, var):
         self.top.withdraw()

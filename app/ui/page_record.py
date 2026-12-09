@@ -18,6 +18,7 @@ class RecordPage(tk.Frame):
         self.app = app
         self._last_key = None
         self._saved_name = None
+        self._window_info = {}
 
         # 顶部：记录移动轨迹 / 记录键盘操作 开关
         top = tk.Frame(self, bg=WHITE)
@@ -85,6 +86,7 @@ class RecordPage(tk.Frame):
             recorder.record_moves = self.switch.value
             recorder.record_keys = self.key_switch.value
             self._saved_name = None
+            self._window_info = self.app.window_info_for_save()
             recorder.start()
         self.tick()
 
@@ -94,7 +96,7 @@ class RecordPage(tk.Frame):
             return
         name = "录制_" + time.strftime("%Y%m%d_%H%M%S")
         duration = events[-1]["t"] if events else 0
-        self.app.store.add(name, events, duration)
+        self.app.store.add(name, events, duration, **self._window_info)
         self._saved_name = name
         self.app.macro_page.reload()
 

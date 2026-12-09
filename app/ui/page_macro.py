@@ -19,7 +19,9 @@ HELP_TEXT = (
     "3. 通过「循环」下拉框可设置回放次数（或无限循环，按 F8 停止）。\n"
     "4. 点击「转脚本」可把录制的宏转换成可视化积木，在「脚本定制」页继续编辑。\n"
     "5. 「导入 / 导出」用于在电脑之间分享宏文件（JSON 格式）。\n"
-    "6. 「定时」可在指定秒数后自动开始回放。"
+    "6. 「定时」可在指定秒数后自动开始回放。\n"
+    "7. 「窗口绑定」可让宏/脚本坐标跟随目标窗口移动；顶部「速度」和「暂停」\n"
+    "   用于调整回放速度或暂停/继续。"
 )
 
 
@@ -41,6 +43,12 @@ class MacroPage(tk.Frame):
         self.btn_export.pack(side="left", padx=theme.px(4))
         self.btn_timer = ToolButton(toolbar, "timer", "定时", command=self._timer)
         self.btn_timer.pack(side="left", padx=theme.px(4))
+        self.btn_bind = ToolButton(toolbar, "window", "窗口绑定",
+                                   command=self._open_window_bind)
+        self.btn_bind.pack(side="left", padx=theme.px(4))
+        self.bind_label = tk.Label(toolbar, text="", bg=WHITE,
+                                   fg=theme.COLORS["text_muted"], font=theme.font(9))
+        self.bind_label.pack(side="left", padx=(theme.px(2), 0))
 
         self.loop_box = make_combobox(toolbar, LOOP_OPTIONS, width=10, font_size=10)
         self.loop_box.set(LOOP_OPTIONS[0])
@@ -70,6 +78,7 @@ class MacroPage(tk.Frame):
         self.bar = ActionBar(bar_wrap, command=self.handle_hotkey)
         self.bar.pack()
 
+        self.refresh_bind_label()
         self.reload()
 
     # ------------------------------------------------------------ 列表
@@ -154,10 +163,15 @@ class MacroPage(tk.Frame):
         if self.app.player.running:
             self.app.player.stop()
             return
+        try:
+            binding = self.app.build_binding(macro)
+        except Exception as exc:
+            messagebox.showerror("窗口绑定", str(exc), parent=self.app.root)
+            return
         self.selected_id = macro.id
         self.app.stop_other_engines(except_="play")
         loop = LOOP_MAP.get(self.loop_box.get(), 1)
-        self.app.player.play(macro, loop)
+        self.app.player.play(macro, loop, binding=binding)
         self.reload()
 
     def _rename(self, macro):
@@ -188,7 +202,11 @@ class MacroPage(tk.Frame):
         if not cmds:
             messagebox.showinfo("转脚本", "没有转换出可用的命令。", parent=self.app.root)
             return
-        script = self.app.store.add_script(macro.name + "（脚本）", cmds)
+        script = self.app.store.add_script(
+            macro.name + "（脚本）", cmds,
+            window_title=macro.window_title,
+            window_x=macro.window_x,
+            window_y=macro.window_y)
         script_page = getattr(self.app, "script_page", None)
         if script_page:
             script_page.selected_id = script.id
@@ -252,8 +270,24 @@ class MacroPage(tk.Frame):
     def _help(self):
         messagebox.showinfo("使用帮助", HELP_TEXT, parent=self.app.root)
 
+    def refresh_bind_label(self):
+        settings = self.app.settings
+        title = str(settings.get("window_title", "")).strip()
+        if settings.get("bind_window") and title:
+            shown = title if len(title) <= 18 else title[:18] + "…"
+            self.bind_label.config(text="已绑定：%s" % shown,
+                                   fg=theme.COLORS["primary"])
+        else:
+            self.bind_label.config(text="未绑定窗口",
+                                   fg=theme.COLORS["text_muted"])
+
+    def _open_window_bind(self):
+        from .window_bind import WindowBindDialog
+        WindowBindDialog(self.app, on_saved=self.refresh_bind_label)
+
     # ------------------------------------------------------------ 页面接口
     def on_show(self):
+        self.refresh_bind_label()
         self.reload()
 
     def handle_hotkey(self):

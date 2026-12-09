@@ -20,10 +20,23 @@ DEFAULT_SETTINGS = {
     "custom_value": "1",        # 自定义频率数值
     "custom_unit": "秒/次",      # 自定义频率单位：秒/次 或 次/秒
     "hotkey": "F8",             # 启停全局热键
+    "stop_hotkey": "F9",        # 独立急停热键
     "record_moves": True,       # 录制时是否记录移动轨迹
     "record_keys": True,        # 录制时是否记录键盘操作
     "always_on_top": False,     # 窗口置顶
     "min_to_tray": True,        # 关闭窗口时最小化到托盘
+    "click_limit": 0,           # 连点次数上限，0 表示不限
+    "click_delay": 0.0,         # 开始连点前的倒计时（秒）
+    "click_jitter": 0,          # 点击间隔随机浮动百分比（0~90）
+    "click_fixed": False,       # 是否固定坐标连点
+    "click_x": 0,               # 固定坐标 X
+    "click_y": 0,               # 固定坐标 Y
+    "click_hold": 0.0,          # 每次按下保持时长（秒），0 表示普通点击
+    "click_double": False,      # 是否双击
+    "playback_speed": 1.0,      # 宏/脚本回放倍速（0.5 ~ 2.0）
+    "bind_window": False,       # 是否启用窗口绑定
+    "window_title": "",         # 绑定的目标窗口标题
+    "window_require_foreground": True,  # 仅当目标窗口在前台时执行
 }
 
 

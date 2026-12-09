@@ -22,6 +22,22 @@ def screen_origin():
         return 0, 0
 
 
+def parse_region(text):
+    """把 'left,top,right,bottom' 解析为屏幕坐标区域，无效返回 None。"""
+    if not text:
+        return None
+    try:
+        parts = [int(p.strip()) for p in str(text).replace("，", ",").split(",")]
+    except (TypeError, ValueError):
+        return None
+    if len(parts) != 4:
+        return None
+    left, top, right, bottom = parts
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
 def grab_screen(region=None):
     """截取屏幕，返回 RGB 的 numpy 数组 (H, W, 3)。
 
@@ -69,6 +85,7 @@ def match_template(screen, template, threshold=0.9, region=None, step=1):
     screen 必须是整块虚拟屏幕的截图（vision.grab_screen() 的返回值）。
     返回的 x, y 为模板左上角的屏幕绝对坐标（多显示器时已换算到系统坐标系）。
     region=(left,top,right,bottom) 为屏幕坐标，用于限定搜索区域。
+    threshold=None 时不按阈值过滤，始终返回最佳匹配（用于调试显示相似度）。
     step>1 时按步长粗搜索，用于提速（会先粗后精）。
     """
     if screen is None or template is None:
@@ -123,7 +140,7 @@ def match_template(screen, template, threshold=0.9, region=None, step=1):
     idx = int(np.argmax(ncc))
     iy, ix = divmod(idx, ncc.shape[1])
     score = float(ncc[iy, ix])
-    if score < threshold:
+    if threshold is not None and score < threshold:
         return None
     return int(ix + offset_x), int(iy + offset_y), score
 

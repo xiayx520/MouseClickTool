@@ -6,7 +6,7 @@ from tkinter import messagebox, simpledialog
 from .. import commands, config, theme
 from ..widgets import ActionBar, RoundedButton
 from .command_dialog import CommandDialog
-from .common import PAD_X, make_combobox, make_scroll_area
+from .common import PAD_X, center_over, make_combobox, make_scroll_area
 
 WHITE = theme.COLORS["bg"]
 SELECTED_BG = "#EAF7F0"
@@ -28,9 +28,11 @@ HELP_TEXT = (
     "   图像识别点击、启动程序、循环、条件判断。\n"
     "3. 选中一条命令后，可用「上移 / 下移 / 编辑 / 删除」调整流程；\n"
     "   循环与条件判断可以嵌套其它命令。\n"
-    "4. 「图像识别点击」和「条件判断」需要先准备模板截图（可现场框选）。\n"
-    "5. 「清理截图」可一键删除图像识别用到的全部模板截图。\n"
-    "6. 按 F8 或点「播放」即可运行脚本，运行中再按 F8 停止。"
+    "4. 点击/移动/滚轮命令可点「拾取坐标」，直接在屏幕上单击取点。\n"
+    "5. 「图像识别点击 / 条件判断」可框选搜索区域，并点「测试」立即查看\n"
+    "   相似度和命中位置。\n"
+    "6. 「模板管理」可查看模板缩略图、预览或删除单张，并显示被哪些脚本引用。\n"
+    "7. 按 F8 或点「播放」即可运行脚本，运行中再按 F8 停止。"
 )
 
 
@@ -65,6 +67,9 @@ class ScriptPage(tk.Frame):
         RoundedButton(bar1, "新建", command=self._new_script, width=56, height=30,
                       radius=7).pack(side="right", padx=theme.px(4))
         RoundedButton(bar1, "清理截图", command=self._clear_templates, width=80,
+                      height=30, radius=7, bg="#8FA79C").pack(side="right",
+                                                              padx=theme.px(4))
+        RoundedButton(bar1, "模板管理", command=self._open_templates, width=80,
                       height=30, radius=7, bg="#8FA79C").pack(side="right",
                                                               padx=theme.px(4))
 
@@ -284,7 +289,8 @@ class ScriptPage(tk.Frame):
                                       parent=self.app.root)
         if not name:
             return
-        macro = self.app.store.add_script(name.strip())
+        macro = self.app.store.add_script(
+            name.strip(), **self.app.window_info_for_save())
         self.selected_id = macro.id
         self.selected_path = None
         self.reload()
@@ -310,6 +316,10 @@ class ScriptPage(tk.Frame):
             self.app.store.remove(macro.id)
             self.selected_path = None
             self.reload()
+
+    def _open_templates(self):
+        from .template_manager import TemplateManagerDialog
+        TemplateManagerDialog(self.app)
 
     def _clear_templates(self):
         """删除图像识别用到的全部模板截图。"""
@@ -362,6 +372,7 @@ class ScriptPage(tk.Frame):
                           command=lambda t=cmd_type: self._do_add(picker, containers, t),
                           width=112, height=32, radius=7, canvas_bg=WHITE).grid(
                 row=i // 2, column=i % 2, padx=theme.px(5), pady=theme.px(5))
+        center_over(picker, self.app.root)
         picker.grab_set()
         picker.focus_force()
 
@@ -447,9 +458,14 @@ class ScriptPage(tk.Frame):
         if not macro or not macro.commands:
             messagebox.showinfo("播放脚本", "当前脚本还没有任何命令。", parent=self.app.root)
             return
+        try:
+            binding = self.app.build_binding(macro)
+        except Exception as exc:
+            messagebox.showerror("窗口绑定", str(exc), parent=self.app.root)
+            return
         self.app.stop_other_engines(except_="play")
         loop = LOOP_MAP.get(self.loop_box.get(), 1)
-        self.app.player.play(macro, loop)
+        self.app.player.play(macro, loop, binding=binding)
         self.reload()
 
     # ------------------------------------------------------------ 页面接口

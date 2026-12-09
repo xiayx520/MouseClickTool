@@ -175,6 +175,20 @@ def icon_help(canvas, cx, cy, size, color):
     canvas.create_text(cx, cy, text="?", fill=color, font=theme.font(10, True))
 
 
+def icon_window(canvas, cx, cy, size, color):
+    """窗口图标（窗口边框 + 标题栏）。"""
+    s = size
+    w = max(2, theme.px(1.5))
+    x1, y1 = cx - 0.42 * s, cy - 0.38 * s
+    x2, y2 = cx + 0.42 * s, cy + 0.38 * s
+    draw_round_rect(canvas, x1, y1, x2, y2, theme.px(3), fill="", outline=color,
+                    width=w)
+    canvas.create_line(x1, cy - 0.18 * s, x2, cy - 0.18 * s, fill=color, width=w)
+    r = max(1.5, theme.px(1.5))
+    canvas.create_oval(cx - 0.32 * s - r, cy - 0.31 * s - r,
+                       cx - 0.32 * s + r, cy - 0.31 * s + r, fill=color, outline="")
+
+
 def icon_pin(canvas, cx, cy, size, color):
     """置顶图标（图钉）。"""
     s = size
@@ -644,7 +658,7 @@ class ToolButton(tk.Canvas):
                              fill=canvas_bg, outline="")
         drawer = {
             "import": icon_import, "export": icon_export,
-            "timer": icon_timer, "help": icon_help,
+            "timer": icon_timer, "help": icon_help, "window": icon_window,
         }[kind]
         drawer(self, theme.px(15), height / 2, theme.px(19), color)
         self.create_text(theme.px(27), height / 2 + theme.px(1), text=text, anchor="w",

@@ -11,6 +11,23 @@ BAR_WIDTH = 680     # 操作条宽度（96 DPI 设计值）
 BAR_HEIGHT = 64     # 操作条高度（96 DPI 设计值）
 
 
+def center_over(window, parent, y_divisor=3):
+    """把窗口水平居中、垂直偏上地放到 parent 上方。
+
+    新建 Toplevel 默认会出现在屏幕左上角，所有弹窗创建后都应调用本函数。
+    """
+    window.update_idletasks()
+    width = window.winfo_width()
+    height = window.winfo_height()
+    if width <= 1:
+        width = window.winfo_reqwidth()
+    if height <= 1:
+        height = window.winfo_reqheight()
+    x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - height) // y_divisor
+    window.geometry("+%d+%d" % (max(0, x), max(0, y)))
+
+
 def form_label(parent, text, row, column=0, width=13):
     """右侧对齐的表单标签。"""
     label = tk.Label(parent, text=text, bg=WHITE, fg=theme.COLORS["text"],

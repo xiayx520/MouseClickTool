@@ -5,6 +5,7 @@
 """
 
 import os
+import random
 import shlex
 import shutil
 import subprocess
@@ -12,6 +13,8 @@ import threading
 import time
 
 from pynput import keyboard, mouse
+
+from . import win_utils
 
 BUTTONS = {
     "left": mouse.Button.left,
@@ -122,22 +125,49 @@ class ClickEngine:
         self._on_change = on_change
         self.button = "left"
         self.interval = 1.0
+        self.limit = 0
+        self.start_delay = 0.0
+        self.jitter = 0.0
+        self.fixed = False
+        self.x = 0
+        self.y = 0
+        self.hold = 0.0
+        self.double = False
+        self.countdown = 0.0
         self.running = False
         self.click_count = 0
         self._lock = threading.Lock()
 
-    def configure(self, button=None, interval=None):
+    def configure(self, button=None, interval=None, limit=None, start_delay=None,
+                  jitter=None, fixed=None, x=None, y=None, hold=None, double=None):
         with self._lock:
             if button:
                 self.button = button
             if interval is not None:
                 self.interval = max(0.001, float(interval))
+            if limit is not None:
+                self.limit = max(0, int(limit))
+            if start_delay is not None:
+                self.start_delay = max(0.0, float(start_delay))
+            if jitter is not None:
+                self.jitter = max(0.0, min(0.9, float(jitter)))
+            if fixed is not None:
+                self.fixed = bool(fixed)
+            if x is not None:
+                self.x = int(x)
+            if y is not None:
+                self.y = int(y)
+            if hold is not None:
+                self.hold = max(0.0, min(10.0, float(hold)))
+            if double is not None:
+                self.double = bool(double)
 
     def start(self):
         if self.running:
             return
         self.running = True
         self.click_count = 0
+        self.countdown = self.start_delay
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -154,18 +184,54 @@ class ClickEngine:
         self.stop() if self.running else self.start()
 
     def _run(self):
-        while not self._stop.is_set():
-            with self._lock:
-                button = BUTTONS.get(self.button, mouse.Button.left)
-                interval = self.interval
-            try:
-                self._controller.click(button)
-                self.click_count += 1
-            except Exception:
-                pass
-            _sleep_until(self._stop, time.perf_counter() + interval)
-        self.running = False
-        self._notify()
+        try:
+            if self.start_delay > 0:
+                deadline = time.perf_counter() + self.start_delay
+                while not self._stop.is_set():
+                    remain = deadline - time.perf_counter()
+                    self.countdown = max(0.0, remain)
+                    if remain <= 0:
+                        break
+                    time.sleep(min(0.05, remain))
+            self.countdown = 0.0
+
+            while not self._stop.is_set():
+                with self._lock:
+                    button = BUTTONS.get(self.button, mouse.Button.left)
+                    interval = self.interval
+                    limit = self.limit
+                    jitter = self.jitter
+                    fixed = self.fixed
+                    x, y = self.x, self.y
+                    hold = self.hold
+                    double = self.double
+                try:
+                    if fixed:
+                        self._controller.position = (x, y)
+                    if double:
+                        self._controller.click(button)
+                        time.sleep(0.05)
+                        self._controller.click(button)
+                    elif hold > 0:
+                        self._controller.press(button)
+                        try:
+                            _sleep_until(self._stop, time.perf_counter() + hold)
+                        finally:
+                            self._controller.release(button)
+                    else:
+                        self._controller.click(button)
+                    self.click_count += 1
+                except Exception:
+                    pass
+                if limit and self.click_count >= limit:
+                    break
+                if jitter:
+                    interval *= random.uniform(1.0 - jitter, 1.0 + jitter)
+                _sleep_until(self._stop, time.perf_counter() + interval)
+        finally:
+            self.countdown = 0.0
+            self.running = False
+            self._notify()
 
     def _notify(self):
         if self._on_change:
@@ -188,7 +254,7 @@ class MouseRecorder:
         self.recording = False
         self.record_moves = True
         self.record_keys = True
-        self.ignore_key = None          # 启停热键名，录制时跳过（例如 f8）
+        self.ignore_keys = set()        # 启停/急停热键，录制时跳过
         self.events = []
         self._t0 = 0.0
         self._last_move = None
@@ -267,7 +333,7 @@ class MouseRecorder:
         info = serialize_key(key)
         if not info:
             return
-        if self.ignore_key and info.get("name") == self.ignore_key:
+        if info.get("name") in self.ignore_keys:
             return
         info.update({"type": "key", "t": self._elapsed(), "pressed": True})
         self.events.append(info)
@@ -278,7 +344,7 @@ class MouseRecorder:
         info = serialize_key(key)
         if not info:
             return
-        if self.ignore_key and info.get("name") == self.ignore_key:
+        if info.get("name") in self.ignore_keys:
             return
         info.update({"type": "key", "t": self._elapsed(), "pressed": False})
         self.events.append(info)
@@ -308,17 +374,28 @@ class MacroPlayer:
         self._kb_controller = keyboard.Controller()
         self._thread = None
         self._stop = threading.Event()
+        self._pause = threading.Event()
         self._on_change = on_change
         self._on_error = on_error
+        self._binding = None
+        self.speed = 1.0
+        self.waiting_window = False
         self.running = False
         self.loop = 1
         self.current_name = ""
 
-    def play(self, macro, loop=1):
+    @property
+    def paused(self):
+        return self._pause.is_set()
+
+    def play(self, macro, loop=1, binding=None):
         if self.running:
             return
         self.running = True
         self.loop = loop
+        self._binding = binding
+        self._pause.clear()
+        self.waiting_window = False
         self.current_name = getattr(macro, "name", "")
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, args=(macro,), daemon=True)
@@ -330,28 +407,115 @@ class MacroPlayer:
             return
         self.running = False
         self._stop.set()
+        self._pause.clear()
+        self.waiting_window = False
         self._notify()
 
-    def toggle(self, macro, loop=1):
+    def pause(self):
+        if self.running:
+            self._pause.set()
+            self._notify()
+
+    def resume(self):
+        self._pause.clear()
+        self._notify()
+
+    def toggle_pause(self):
+        if not self.running:
+            return
+        if self._pause.is_set():
+            self._pause.clear()
+        else:
+            self._pause.set()
+        self._notify()
+
+    def toggle(self, macro, loop=1, binding=None):
         if self.running:
             self.stop()
         else:
-            self.play(macro, loop)
+            self.play(macro, loop, binding=binding)
 
     # 兼容：接受命令树或扁平事件列表
     def _run(self, target):
         commands = getattr(target, "commands", None)
-        cycles = 0
-        while not self._stop.is_set():
-            if commands:
-                self._exec_block(commands)
-            else:
-                self._play_events(getattr(target, "events", []))
-            cycles += 1
-            if self.loop and cycles >= self.loop:
-                break
-        self.running = False
-        self._notify()
+        try:
+            if self._binding and self._binding.get("require_foreground"):
+                win_utils.activate_window(self._binding.get("hwnd"))
+            cycles = 0
+            while not self._stop.is_set():
+                if commands:
+                    self._exec_block(commands)
+                else:
+                    self._play_events(getattr(target, "events", []))
+                cycles += 1
+                if self.loop and cycles >= self.loop:
+                    break
+        finally:
+            self.waiting_window = False
+            self._pause.clear()
+            self._binding = None
+            self.running = False
+            self._notify()
+
+    # -------------------------------------------------- 回放控制
+    def _sleep(self, seconds):
+        """按倍速等待；暂停时冻结剩余时间，停止时立即返回。"""
+        speed = max(0.5, min(2.0, float(self.speed or 1.0)))
+        remaining = max(0.0, float(seconds)) / speed
+        last = time.perf_counter()
+        while remaining > 0:
+            if self._stop.is_set():
+                return
+            if self._pause.is_set():
+                last = time.perf_counter()
+                time.sleep(0.05)
+                continue
+            now = time.perf_counter()
+            remaining -= now - last
+            last = now
+            if remaining > 0:
+                time.sleep(min(0.01, remaining))
+
+    def _target_hwnd(self, binding):
+        hwnd = binding.get("hwnd")
+        if hwnd and win_utils.is_window(hwnd):
+            return hwnd
+        hwnd = win_utils.find_window(binding.get("title", ""))
+        binding["hwnd"] = hwnd
+        return hwnd
+
+    def _wait_ready(self):
+        """处理暂停与窗口前台校验，返回 False 表示已停止。"""
+        while self._pause.is_set() and not self._stop.is_set():
+            time.sleep(0.05)
+        if self._stop.is_set():
+            return False
+        binding = self._binding
+        if not binding or not binding.get("require_foreground"):
+            return True
+        hwnd = self._target_hwnd(binding)
+        if hwnd and win_utils.is_foreground(hwnd):
+            return True
+        self.waiting_window = True
+        try:
+            while not self._stop.is_set():
+                while self._pause.is_set() and not self._stop.is_set():
+                    time.sleep(0.05)
+                if self._stop.is_set():
+                    return False
+                hwnd = self._target_hwnd(binding)
+                if hwnd and win_utils.is_foreground(hwnd):
+                    return True
+                time.sleep(0.15)
+            return False
+        finally:
+            self.waiting_window = False
+
+    def _offset(self):
+        binding = self._binding
+        if not binding:
+            return 0, 0
+        return int(binding.get("dx", 0)), int(binding.get("dy", 0))
 
     # -------------------------------------------------- 扁平事件（录制回放）
     def _play_events(self, events):
@@ -362,7 +526,9 @@ class MacroPlayer:
             delay = (ev.get("t", 0) - prev_t) / 1000.0
             prev_t = ev.get("t", 0)
             if delay > 0:
-                _sleep_until(self._stop, time.perf_counter() + delay)
+                self._sleep(delay)
+            if self._stop.is_set():
+                return
             self._dispatch(ev)
 
     # -------------------------------------------------- 命令树（脚本执行）
@@ -373,12 +539,17 @@ class MacroPlayer:
             self._exec_command(cmd)
 
     def _exec_command(self, cmd):
+        if not self._wait_ready():
+            return
         kind = cmd.get("type")
         try:
+            ox, oy = self._offset()
             if kind == "move":
-                self._controller.position = (int(cmd.get("x", 0)), int(cmd.get("y", 0)))
+                self._controller.position = (int(cmd.get("x", 0)) + ox,
+                                             int(cmd.get("y", 0)) + oy)
             elif kind == "click":
-                self._controller.position = (int(cmd.get("x", 0)), int(cmd.get("y", 0)))
+                self._controller.position = (int(cmd.get("x", 0)) + ox,
+                                             int(cmd.get("y", 0)) + oy)
                 button = BUTTONS.get(cmd.get("button", "left"), mouse.Button.left)
                 self._controller.click(button)
             elif kind == "text":
@@ -386,9 +557,10 @@ class MacroPlayer:
             elif kind == "key":
                 self._press_combo(cmd.get("combo", ""))
             elif kind == "wait":
-                _sleep_until(self._stop, time.perf_counter() + max(0.0, float(cmd.get("seconds", 0))))
+                self._sleep(max(0.0, float(cmd.get("seconds", 0))))
             elif kind == "scroll":
-                self._controller.position = (int(cmd.get("x", 0)), int(cmd.get("y", 0)))
+                self._controller.position = (int(cmd.get("x", 0)) + ox,
+                                             int(cmd.get("y", 0)) + oy)
                 self._controller.scroll(int(cmd.get("dx", 0)), int(cmd.get("dy", 0)))
             elif kind == "run":
                 self._run_program(cmd)
@@ -476,10 +648,29 @@ class MacroPlayer:
         exists = False
         try:
             template = vision.load_template(cmd.get("image", ""))
-            screen = vision.grab_screen()
-            hit = vision.match_template(screen, template,
-                                        threshold=float(cmd.get("threshold", 0.9)))
-            exists = hit is not None
+            region = vision.parse_region(cmd.get("region"))
+            template_h, template_w = template.shape[:2]
+            if region is not None:
+                region_w = region[2] - region[0]
+                region_h = region[3] - region[1]
+                if region_w < template_w or region_h < template_h:
+                    self._report_error(
+                        "条件判断的搜索区域(%d×%d)小于模板(%d×%d)，"
+                        "请扩大区域或清除搜索区域"
+                        % (region_w, region_h, template_w, template_h))
+                else:
+                    screen = vision.grab_screen()
+                    hit = vision.match_template(
+                        screen, template,
+                        threshold=float(cmd.get("threshold", 0.9)),
+                        region=region)
+                    exists = hit is not None
+            else:
+                screen = vision.grab_screen()
+                hit = vision.match_template(
+                    screen, template,
+                    threshold=float(cmd.get("threshold", 0.9)))
+                exists = hit is not None
         except Exception:
             exists = False
         self._exec_block(cmd.get("then", []) if exists else cmd.get("else", []))
@@ -490,16 +681,26 @@ class MacroPlayer:
         if template is None:
             return
         threshold = float(cmd.get("threshold", 0.9))
+        region = vision.parse_region(cmd.get("region"))
+        template_h, template_w = template.shape[:2]
+        if region is not None:
+            region_w = region[2] - region[0]
+            region_h = region[3] - region[1]
+            if region_w < template_w or region_h < template_h:
+                raise ValueError(
+                    "搜索区域(%d×%d)小于模板(%d×%d)，请扩大搜索区域或清除区域"
+                    % (region_w, region_h, template_w, template_h))
         timeout = float(cmd.get("timeout", 0.0) or 0.0)
         deadline = time.perf_counter() + max(0.0, timeout)
         match = None
         while True:
-            if self._stop.is_set():
+            if not self._wait_ready():
                 return
-            match = vision.match_center(vision.grab_screen(), template, threshold=threshold)
+            match = vision.match_center(vision.grab_screen(), template,
+                                        threshold=threshold, region=region)
             if match or timeout <= 0 or time.perf_counter() >= deadline:
                 break
-            _sleep_until(self._stop, time.perf_counter() + 0.3)
+            self._sleep(0.3)
         if not match:
             return
         cx, cy, _score = match
@@ -512,19 +713,22 @@ class MacroPlayer:
 
     # -------------------------------------------------- 扁平事件单条派发
     def _dispatch(self, ev):
+        if not self._wait_ready():
+            return
         kind = ev.get("type")
+        ox, oy = self._offset()
         try:
             if kind == "move":
-                self._controller.position = (ev["x"], ev["y"])
+                self._controller.position = (ev["x"] + ox, ev["y"] + oy)
             elif kind == "click":
-                self._controller.position = (ev["x"], ev["y"])
+                self._controller.position = (ev["x"] + ox, ev["y"] + oy)
                 button = BUTTONS.get(ev.get("button", "left"), mouse.Button.left)
                 if ev.get("pressed"):
                     self._controller.press(button)
                 else:
                     self._controller.release(button)
             elif kind == "scroll":
-                self._controller.position = (ev["x"], ev["y"])
+                self._controller.position = (ev["x"] + ox, ev["y"] + oy)
                 self._controller.scroll(ev.get("dx", 0), ev.get("dy", 0))
             elif kind == "key":
                 self._dispatch_key(ev)
