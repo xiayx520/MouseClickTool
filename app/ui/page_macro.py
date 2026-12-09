@@ -1,0 +1,249 @@
+"""鼠标宏页面：管理、播放、导入导出、定时执行。"""
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog
+
+from .. import theme
+from ..widgets import ActionBar, RoundedButton, ToolButton, big_record
+from .common import PAD_X, WHITE, make_combobox, make_scroll_area
+
+LOOP_OPTIONS = ["播放 1 次", "播放 3 次", "播放 5 次", "无限循环"]
+LOOP_MAP = {"播放 1 次": 1, "播放 3 次": 3, "播放 5 次": 5, "无限循环": 0}
+SELECTED_BG = "#EAF7F0"
+ICON_COLOR = "#C9D6D0"
+
+HELP_TEXT = (
+    "鼠标宏使用说明\n\n"
+    "1. 在「鼠标录制」页按 F8 录制一段鼠标操作，会自动保存为一条宏。\n"
+    "2. 在本页选中一条宏，按 F8 或点击「播放」即可回放。\n"
+    "3. 通过「循环」下拉框可设置回放次数（或无限循环，按 F8 停止）。\n"
+    "4. 「导入 / 导出」用于在电脑之间分享宏文件（JSON 格式）。\n"
+    "5. 「定时」可在指定秒数后自动开始回放。"
+)
+
+
+class MacroPage(tk.Frame):
+    """鼠标宏列表与管理。"""
+
+    def __init__(self, master, app):
+        super().__init__(master, bg=WHITE)
+        self.app = app
+        self.selected_id = None
+        self._last_key = None
+
+        # 顶部工具栏
+        toolbar = tk.Frame(self, bg=WHITE)
+        toolbar.pack(fill="x", padx=theme.px(PAD_X), pady=(theme.px(16), 0))
+        self.btn_import = ToolButton(toolbar, "import", "导入", command=self._import)
+        self.btn_import.pack(side="left", padx=(0, theme.px(4)))
+        self.btn_export = ToolButton(toolbar, "export", "导出", command=self._export)
+        self.btn_export.pack(side="left", padx=theme.px(4))
+        self.btn_timer = ToolButton(toolbar, "timer", "定时", command=self._timer)
+        self.btn_timer.pack(side="left", padx=theme.px(4))
+
+        self.loop_box = make_combobox(toolbar, LOOP_OPTIONS, width=10, font_size=10)
+        self.loop_box.set(LOOP_OPTIONS[0])
+        self.loop_box.pack(side="right")
+        tk.Label(toolbar, text="循环：", bg=WHITE, fg=theme.COLORS["text_muted"],
+                 font=theme.font(10)).pack(side="right", padx=(0, theme.px(6)))
+        ToolButton(toolbar, "help", "使用帮助", command=self._help,
+                   color=theme.COLORS["text_muted"]).pack(side="right", padx=theme.px(8))
+
+        # 列表区域
+        self.list_area, self.list_inner = make_scroll_area(self)
+        self.list_area.pack(fill="both", expand=True, padx=theme.px(PAD_X),
+                            pady=(theme.px(10), 0))
+
+        # 空状态
+        self.empty = tk.Frame(self, bg=WHITE)
+        self.empty_icon = tk.Canvas(self.empty, width=theme.px(200), height=theme.px(150),
+                                    bg=WHITE, highlightthickness=0, bd=0)
+        self.empty_icon.pack(pady=(theme.px(20), theme.px(4)))
+        big_record(self.empty_icon, theme.px(100), theme.px(75), theme.px(120), ICON_COLOR)
+        tk.Label(self.empty, text="没有鼠标宏，去「鼠标录制」页录制一段吧",
+                 bg=WHITE, fg=theme.COLORS["text_muted"], font=theme.font(11)).pack()
+
+        # 底部操作条
+        bar_wrap = tk.Frame(self, bg=WHITE)
+        bar_wrap.pack(side="bottom", fill="x", padx=theme.px(PAD_X), pady=(0, theme.px(26)))
+        self.bar = ActionBar(bar_wrap, command=self.handle_hotkey)
+        self.bar.pack()
+
+        self.reload()
+
+    # ------------------------------------------------------------ 列表
+    def reload(self):
+        for child in self.list_inner.winfo_children():
+            child.destroy()
+        macros = self.app.store.macros
+        if macros and self.selected_id not in [m.id for m in macros]:
+            self.selected_id = macros[0].id
+        if not macros:
+            self.selected_id = None
+
+        if macros:
+            self.empty.pack_forget()
+            self.list_area.pack(fill="both", expand=True, padx=theme.px(PAD_X),
+                                pady=(theme.px(10), 0))
+            for macro in macros:
+                self._make_row(macro)
+        else:
+            self.list_area.pack_forget()
+            self.empty.pack(fill="both", expand=True)
+        self.tick()
+
+    def _make_row(self, macro):
+        selected = macro.id == self.selected_id
+        bg = SELECTED_BG if selected else theme.COLORS["surface"]
+        row = tk.Frame(self.list_inner, bg=bg)
+        row.pack(fill="x", pady=theme.px(4))
+
+        bar = tk.Frame(row, bg=theme.COLORS["primary"] if selected else bg,
+                       width=theme.px(4))
+        bar.pack(side="left", fill="y")
+
+        info = tk.Frame(row, bg=bg)
+        info.pack(side="left", fill="both", expand=True, padx=theme.px(12), pady=theme.px(8))
+        name = tk.Label(info, text=macro.name, bg=bg, fg=theme.COLORS["text"],
+                        font=theme.font(11, True), anchor="w")
+        name.pack(anchor="w")
+        meta = tk.Label(
+            info,
+            text="时长 %s · %d 个动作 · 点击 %d 次 · 创建于 %s" % (
+                macro.duration_text(), macro.event_count, macro.click_count,
+                macro.created_text()),
+            bg=bg, fg=theme.COLORS["text_muted"], font=theme.font(9), anchor="w")
+        meta.pack(anchor="w")
+
+        btns = tk.Frame(row, bg=bg)
+        btns.pack(side="right", padx=theme.px(10))
+        RoundedButton(btns, "播放", command=lambda m=macro: self._play(m),
+                      width=62, height=30, radius=7, canvas_bg=bg).pack(
+            side="left", padx=theme.px(4))
+        RoundedButton(btns, "重命名", command=lambda m=macro: self._rename(m),
+                      width=74, height=30, radius=7, bg="#8FA79C",
+                      canvas_bg=bg).pack(side="left", padx=theme.px(4))
+        RoundedButton(btns, "删除", command=lambda m=macro: self._delete(m),
+                      width=62, height=30, radius=7, bg=theme.COLORS["danger"],
+                      canvas_bg=bg).pack(side="left", padx=theme.px(4))
+
+        for widget in (row, bar, info, name, meta):
+            widget.bind("<Button-1>", lambda e, m=macro: self._select(m.id))
+
+    def _select(self, macro_id):
+        if self.selected_id != macro_id:
+            self.selected_id = macro_id
+            self.reload()
+
+    def _selected_macro(self):
+        return self.app.store.get(self.selected_id) if self.selected_id else None
+
+    # ------------------------------------------------------------ 操作
+    def _play(self, macro):
+        if self.app.player.running:
+            self.app.player.stop()
+            return
+        self.selected_id = macro.id
+        self.app.stop_other_engines(except_="play")
+        loop = LOOP_MAP.get(self.loop_box.get(), 1)
+        self.app.player.play(macro, loop)
+        self.reload()
+
+    def _rename(self, macro):
+        name = simpledialog.askstring("重命名", "新的宏名称：", initialvalue=macro.name,
+                                      parent=self.app.root)
+        if name:
+            self.app.store.rename(macro.id, name.strip())
+            self.reload()
+
+    def _delete(self, macro):
+        if messagebox.askyesno("删除宏", "确定删除宏「%s」吗？" % macro.name,
+                               parent=self.app.root):
+            self.app.store.remove(macro.id)
+            self.reload()
+
+    def _import(self):
+        path = filedialog.askopenfilename(
+            title="导入宏", filetypes=[("宏文件", "*.json"), ("所有文件", "*.*")],
+            parent=self.app.root)
+        if not path:
+            return
+        imported = self.app.store.import_file(path)
+        if imported:
+            messagebox.showinfo("导入成功", "已导入 %d 条宏。" % len(imported),
+                                parent=self.app.root)
+        else:
+            messagebox.showwarning("导入失败", "文件中没有可用的宏数据。",
+                                   parent=self.app.root)
+        self.reload()
+
+    def _export(self):
+        macro = self._selected_macro()
+        if not macro:
+            messagebox.showinfo("导出宏", "请先选择一条宏。", parent=self.app.root)
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出宏", defaultextension=".json",
+            initialfile=macro.name + ".json",
+            filetypes=[("宏文件", "*.json")], parent=self.app.root)
+        if not path:
+            return
+        self.app.store.export_file(macro, path)
+        messagebox.showinfo("导出成功", "已导出到：\n" + path, parent=self.app.root)
+
+    def _timer(self):
+        macro = self._selected_macro()
+        if not macro:
+            messagebox.showinfo("定时执行", "请先选择一条宏。", parent=self.app.root)
+            return
+        seconds = simpledialog.askinteger(
+            "定时执行", "多少秒后开始播放「%s」？" % macro.name, initialvalue=5,
+            minvalue=1, maxvalue=3600, parent=self.app.root)
+        if not seconds:
+            return
+        self.app.root.after(seconds * 1000, lambda: self._play(macro))
+        messagebox.showinfo("定时执行", "%d 秒后开始播放。" % seconds, parent=self.app.root)
+
+    def _help(self):
+        messagebox.showinfo("使用帮助", HELP_TEXT, parent=self.app.root)
+
+    # ------------------------------------------------------------ 页面接口
+    def on_show(self):
+        self.reload()
+
+    def handle_hotkey(self):
+        if self.app.player.running:
+            self.app.player.stop()
+            self.tick()
+            return
+        macro = self._selected_macro()
+        if macro:
+            self._play(macro)
+
+    def tick(self):
+        playing = self.app.player.running
+        macro = self._selected_macro()
+        key = (playing, self.selected_id, self.app.hotkey_display(),
+               len(self.app.store.macros))
+        if key == self._last_key:
+            return
+        self._last_key = key
+        hotkey = self.app.hotkey_display()
+        if playing:
+            self.bar.set_segments([
+                {"text": "按 "},
+                {"chip": hotkey, "color": theme.COLORS["accent"]},
+                {"text": " 键停止播放「%s」" % self.app.player.current_name},
+            ])
+        elif macro:
+            self.bar.set_segments([
+                {"text": "按 "},
+                {"chip": hotkey, "color": theme.COLORS["accent"]},
+                {"text": " 键或点击 "},
+                {"text": "播放", "color": theme.COLORS["accent"]},
+                {"text": " 回放「%s」" % macro.name},
+            ])
+        else:
+            self.bar.set_segments([
+                {"text": "暂无可播放的宏，请先到「鼠标录制」页录制"},
+            ])
