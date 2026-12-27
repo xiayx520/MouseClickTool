@@ -10,6 +10,7 @@ from pynput import keyboard, mouse
 from app import engine
 from app.engine import ClickEngine, MacroPlayer, MouseRecorder
 from app.runner import RunOptions
+from app.version import APP_VERSION
 from tests.helpers import FakeRuntime, join_thread, wait_until
 
 
@@ -260,7 +261,7 @@ def test_macro_player_runs_script_emits_events_and_finishes():
     assert kinds.count("command_start") == 2 and kinds.count("command_end") == 2
     end = raw_events[-1]
     assert end.status == "finished" and end.detail["exit_reason"] == ""
-    assert raw_events[0].detail["app_version"] == "1.1.0"
+    assert raw_events[0].detail["app_version"] == APP_VERSION
     assert raw_events[0].detail["options"]["failure_policy"] == "stop"
     assert player.current_path == (1,)
     assert player.step_count == 2

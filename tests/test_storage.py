@@ -222,7 +222,7 @@ def test_load_macros_file_migrates_v1_with_backup():
     storage.load_macros_file()
     assert len(storage.list_backups(config.MACROS_FILE)) == 1
 
-    assert storage.load_macros_file(auto_migrate=False)[0]["schema_version"] == 2
+    assert storage.load_macros_file(auto_migrate=False)[0]["schema_version"] == SCHEMA_VERSION
 
 
 def test_load_macros_file_missing_and_corrupt():

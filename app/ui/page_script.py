@@ -1,9 +1,10 @@
 """脚本定制页面：以“积木”方式编辑自动化命令流程。"""
 
+import json
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from .. import commands, config, theme
+from .. import commands, config, expressions, storage, theme
 from ..runner import RunOptions
 from ..widgets import ActionBar, RoundedButton
 from .command_dialog import CommandDialog
@@ -24,23 +25,25 @@ TYPE_COLORS = {
     "move": "#8FA79C", "click": "#3DAE79", "text": "#4A90D9", "key": "#7B61C0",
     "wait": "#C0A020", "scroll": "#8FA79C", "image": "#FF9F43", "run": "#E5533D",
     "loop": "#2F9E8F", "if": "#C060A0",
+    "set": "#3F8F7A", "while": "#2F9E8F", "break": "#B06040",
+    "continue": "#B06040", "if_expr": "#C060A0", "return": "#7B61C0",
+    "call": "#4A90D9", "clipboard_set": "#8A6FB0", "clipboard_get": "#8A6FB0",
 }
 
 HELP_TEXT = (
     "脚本定制使用说明\n\n"
     "1. 用「新建」创建一条脚本，再点「添加命令」把积木搭起来。\n"
-    "2. 支持：移动鼠标、鼠标点击、输入文本、按键、等待、滚轮、\n"
-    "   图像识别点击、启动程序、循环、条件判断。\n"
-    "3. 选中一条命令后，可用「上移 / 下移 / 编辑 / 删除」调整流程；\n"
-    "   循环与条件判断可以嵌套其它命令。\n"
-    "4. 点击/移动/滚轮命令可点「拾取坐标」，直接在屏幕上单击取点。\n"
-    "5. 「图像识别点击 / 条件判断」可框选搜索区域，并点「测试」立即查看\n"
-    "   相似度和命中位置。\n"
-    "6. 「模板管理」可查看模板缩略图、预览或删除单张，并显示被哪些脚本引用。\n"
-    "7. 按 F8 或点「▶ 播放」即可运行脚本；「调试」暂停在第一条命令前，\n"
-    "   「单步」逐条执行，「断点」在选中命令前暂停，「干跑」只读验证不注入键鼠。\n"
-    "8. 「运行日志」可查看每次运行的命令事件并导出文本 / JSONL。\n"
-    "9. 「导入 / 导出」使用 .ldq 项目包，内嵌模板图片，可跨电脑直接运行。"
+    "2. 支持：鼠标、键盘、等待、图像识别、启动程序、循环、条件判断，\n"
+    "   以及 v1.2 的变量/表达式、While、Break/Continue/Return、\n"
+    "   调用子脚本、读写剪贴板和进程等待/输出变量。\n"
+    "3. 文本/坐标/等待等字段可写 ${变量} 或 ${表达式}；选中命令可上移/下移/编辑/删除，\n"
+    "   容器命令（循环 / 条件 / While / 表达式条件）可嵌套其它命令。\n"
+    "4. 「变量/参数」可编辑脚本说明与参数声明；运行含必填参数的脚本时会提示输入。\n"
+    "5. 「分组」下拉可筛选脚本，「管理分组」可重命名或清除分组。\n"
+    "6. 「模板管理」查看/删除模板截图；「运行日志」查看运行事件并导出。\n"
+    "7. F8 播放；「调试」暂停在第一条命令前，「单步」逐条执行，「断点」在选中命令前暂停，\n"
+    "   「干跑」只读验证不注入键鼠、不写剪贴板、不启动程序。\n"
+    "8. 「导入 / 导出」使用 .ldq 项目包，自动带入被调用的子脚本与引用模板。"
 )
 
 
@@ -58,6 +61,9 @@ class ScriptPage(tk.Frame):
         self._page_macro_id = None
         self._rows = {}
         self._last_runtime_key = None
+        self._auto_view_child = False
+        self._run_root_id = None
+        self._group_filter = "全部分组"
 
         # ---------------- 第一行：脚本选择与管理
         bar1 = tk.Frame(self, bg=WHITE)
@@ -87,6 +93,29 @@ class ScriptPage(tk.Frame):
         RoundedButton(bar1, "模板管理", command=self._open_templates, width=80,
                       height=30, radius=7, bg="#8FA79C").pack(side="right",
                                                               padx=theme.px(4))
+
+        # ---------------- 第一行附加：分组筛选、搜索、参数
+        bar1b = tk.Frame(self, bg=WHITE)
+        bar1b.pack(fill="x", padx=theme.px(PAD_X), pady=(theme.px(6), 0))
+        tk.Label(bar1b, text="分组：", bg=WHITE, fg=theme.COLORS["text_muted"],
+                 font=theme.font(9)).pack(side="left")
+        self.group_box = make_combobox(bar1b, ["全部分组"], width=14, font_size=9)
+        self.group_box.set("全部分组")
+        self.group_box.pack(side="left")
+        self.group_box.bind("<<ComboboxSelected>>", lambda e: self._on_filter_change())
+        tk.Label(bar1b, text="搜索：", bg=WHITE, fg=theme.COLORS["text_muted"],
+                 font=theme.font(9)).pack(side="left", padx=(theme.px(10), 0))
+        self.search_var = tk.StringVar()
+        search_entry = tk.Entry(bar1b, textvariable=self.search_var, width=18,
+                                font=theme.font(9), relief="solid", bd=1)
+        search_entry.pack(side="left")
+        search_entry.bind("<KeyRelease>", lambda e: self._on_filter_change())
+        RoundedButton(bar1b, "变量/参数", command=self._open_params_dialog,
+                      width=80, height=26, radius=6, bg="#8FA79C").pack(
+            side="left", padx=(theme.px(8), 0))
+        RoundedButton(bar1b, "管理分组", command=self._manage_groups,
+                      width=80, height=26, radius=6, bg="#8FA79C").pack(
+            side="left", padx=(theme.px(6), 0))
 
         # ---------------- 第二行：命令操作
         bar2 = tk.Frame(self, bg=WHITE)
@@ -195,11 +224,30 @@ class ScriptPage(tk.Frame):
     def _scripts(self):
         return [m for m in self.app.store.macros if m.is_script]
 
+    def _visible_scripts(self):
+        scripts = self._scripts()
+        group = self._group_filter
+        keyword = self.search_var.get().strip().lower() if hasattr(self, "search_var") else ""
+        if group and group != "全部分组":
+            scripts = [m for m in scripts if (m.group or "") == group]
+        if keyword:
+            scripts = [m for m in scripts
+                       if keyword in (m.name or "").lower()
+                       or keyword in (m.description or "").lower()
+                       or keyword in (m.group or "").lower()]
+        return scripts
+
     def _current(self):
         return self.app.store.get(self.selected_id) if self.selected_id else None
 
+    def _on_filter_change(self):
+        self._group_filter = self.group_box.get() or "全部分组"
+        self.selected_id = None
+        self.selected_path = None
+        self.reload()
+
     def _on_pick_script(self):
-        scripts = self._scripts()
+        scripts = self._visible_scripts()
         index = self.script_box.current()
         if 0 <= index < len(scripts):
             self.selected_id = scripts[index].id
@@ -207,7 +255,15 @@ class ScriptPage(tk.Frame):
             self.reload()
 
     def reload(self):
-        scripts = self._scripts()
+        all_scripts = self._scripts()
+        groups = sorted({m.group for m in all_scripts if m.group})
+        values = ["全部分组"] + groups
+        if getattr(self, "group_box", None) is not None:
+            self.group_box["values"] = values
+            if self._group_filter not in values:
+                self._group_filter = "全部分组"
+            self.group_box.set(self._group_filter)
+        scripts = self._visible_scripts()
         if self.selected_id not in [m.id for m in scripts]:
             self.selected_id = scripts[0].id if scripts else None
         self.script_box["values"] = [m.name for m in scripts]
@@ -287,6 +343,10 @@ class ScriptPage(tk.Frame):
         if not player.running or player.state is None:
             return None
         if player.state.macro_id != self.selected_id:
+            return None
+        # 调用子脚本期间，只在当前执行的脚本视图里高亮路径
+        current_sid = getattr(player.state, "current_script_id", "")
+        if current_sid and current_sid != self.selected_id:
             return None
         return player.state
 
@@ -389,6 +449,108 @@ class ScriptPage(tk.Frame):
         self._paint_row(path)
 
     # ------------------------------------------------------------ 脚本管理
+    def _guard_edit(self):
+        player = self.app.player
+        state = getattr(player, "state", None)
+        if (player.running and state is not None
+                and getattr(state, "current_script_id", "") == self.selected_id
+                and state.macro_id != self.selected_id):
+            messagebox.showinfo(
+                "调试子脚本", "当前正在只读查看被调用的子脚本，请停止运行后再编辑。",
+                parent=self.app.root)
+            return False
+        return True
+
+    def _open_params_dialog(self):
+        macro = self._current()
+        if not macro:
+            messagebox.showinfo("变量/参数", "请先选择一条脚本。", parent=self.app.root)
+            return
+        if not self._guard_edit():
+            return
+        top = tk.Toplevel(self.app.root)
+        top.title("变量/参数 - %s" % macro.name)
+        top.configure(bg=WHITE)
+        top.transient(self.app.root)
+        tk.Label(top, text="脚本说明：", bg=WHITE, fg=theme.COLORS["text"],
+                 font=theme.font(10)).pack(anchor="w", padx=theme.px(14),
+                                           pady=(theme.px(12), theme.px(2)))
+        desc_var = tk.StringVar(value=macro.description or "")
+        tk.Entry(top, textvariable=desc_var, width=62, font=theme.font(10),
+                 relief="solid", bd=1).pack(anchor="w", padx=theme.px(14))
+        group_var = tk.StringVar(value=macro.group or "")
+        group_row = tk.Frame(top, bg=WHITE)
+        group_row.pack(anchor="w", padx=theme.px(14), pady=(theme.px(8), 0))
+        tk.Label(group_row, text="分组：", bg=WHITE, fg=theme.COLORS["text"],
+                 font=theme.font(10)).pack(side="left")
+        tk.Entry(group_row, textvariable=group_var, width=30, font=theme.font(10),
+                 relief="solid", bd=1).pack(side="left", padx=(theme.px(4), 0))
+        tk.Label(
+            top,
+            text="参数定义（JSON 数组，可留空）：\n"
+                 "示例：[{\"name\":\"count\",\"type\":\"int\",\"default\":3,"
+                 "\"required\":false,\"sensitive\":false,\"description\":\"次数\"}]\n"
+                 "type 支持 str / int / float / bool；sensitive=true 时日志与界面脱敏。",
+            bg=WHITE, fg=theme.COLORS["text_muted"], font=theme.font(9),
+            justify="left").pack(anchor="w", padx=theme.px(14),
+                                 pady=(theme.px(10), theme.px(4)))
+        text = tk.Text(top, width=64, height=10, font=theme.font(9),
+                       relief="solid", bd=1)
+        text.pack(padx=theme.px(14), pady=(0, theme.px(8)))
+        text.insert("1.0", json.dumps(macro.params or [], ensure_ascii=False, indent=2))
+
+        def save():
+            raw = text.get("1.0", "end").strip()
+            try:
+                data = json.loads(raw) if raw else []
+                if not isinstance(data, list):
+                    raise ValueError("参数定义必须是 JSON 数组")
+                params = storage._normalize_params(data, "params")
+            except Exception as exc:
+                messagebox.showerror("参数定义", "格式无效：%s" % exc, parent=top)
+                return
+            group = group_var.get().strip()
+            if "\n" in group or "\r" in group:
+                messagebox.showerror("参数定义", "分组名不能包含换行。", parent=top)
+                return
+            self.app.store.update_meta(
+                macro.id, group=group,
+                description=desc_var.get().strip(), params=params)
+            top.destroy()
+            self.reload()
+
+        btns = tk.Frame(top, bg=WHITE)
+        btns.pack(anchor="e", padx=theme.px(14), pady=(0, theme.px(12)))
+        RoundedButton(btns, "取消", command=top.destroy, width=56, height=28,
+                      radius=6, bg="#8FA79C").pack(side="right", padx=(theme.px(6), 0))
+        RoundedButton(btns, "保存", command=save, width=56, height=28,
+                      radius=6).pack(side="right")
+
+    def _manage_groups(self):
+        groups = sorted({m.group for m in self._scripts() if m.group})
+        if not groups:
+            messagebox.showinfo("管理分组", "当前没有分组。可先重命名脚本，在分组入口填写分组名。",
+                                parent=self.app.root)
+            return
+        source = simpledialog.askstring(
+            "管理分组", "现有分组：%s\n\n输入要重命名的分组（取消可退出）："
+            % "、".join(groups), parent=self.app.root)
+        if not source or source.strip() not in groups:
+            return
+        source = source.strip()
+        new_name = simpledialog.askstring(
+            "管理分组", "输入新分组名（留空则清除该分组）：", initialvalue=source,
+            parent=self.app.root)
+        if new_name is None:
+            return
+        new_name = new_name.strip()
+        if "\n" in new_name or "\r" in new_name:
+            messagebox.showerror("管理分组", "分组名不能包含换行。", parent=self.app.root)
+            return
+        self.app.store.rename_group(source, new_name)
+        self._group_filter = "全部分组"
+        self.reload()
+
     def _new_script(self):
         name = simpledialog.askstring("新建脚本", "脚本名称：", initialvalue="新脚本",
                                       parent=self.app.root)
@@ -405,16 +567,21 @@ class ScriptPage(tk.Frame):
         if not macro:
             messagebox.showinfo("重命名", "请先选择一条脚本。", parent=self.app.root)
             return
+        if not self._guard_edit():
+            return
         name = simpledialog.askstring("重命名", "新的脚本名称：", initialvalue=macro.name,
                                       parent=self.app.root)
         if name:
-            self.app.store.rename(macro.id, name.strip())
+            self.app.store.update_meta(macro.id, name=name.strip(),
+                                       group=macro.group)
             self.reload()
 
     def _delete_script(self):
         macro = self._current()
         if not macro:
             messagebox.showinfo("删除", "请先选择一条脚本。", parent=self.app.root)
+            return
+        if not self._guard_edit():
             return
         if messagebox.askyesno("删除脚本", "确定删除脚本「%s」吗？" % macro.name,
                                parent=self.app.root):
@@ -457,6 +624,8 @@ class ScriptPage(tk.Frame):
         macro = self._current()
         if not macro:
             messagebox.showinfo("添加命令", "请先新建或选择一条脚本。", parent=self.app.root)
+            return
+        if not self._guard_edit():
             return
         containers = commands.container_branches(macro.commands)
         self._choose_type(containers)
@@ -506,6 +675,8 @@ class ScriptPage(tk.Frame):
         self._edit_at(self.selected_path)
 
     def _edit_at(self, path):
+        if not self._guard_edit():
+            return
         macro = self._current()
         if not macro:
             return
@@ -530,6 +701,8 @@ class ScriptPage(tk.Frame):
         self._delete_at(self.selected_path)
 
     def _delete_at(self, path):
+        if not self._guard_edit():
+            return
         macro = self._current()
         if not macro:
             return
@@ -545,6 +718,8 @@ class ScriptPage(tk.Frame):
         self._move_at(self.selected_path, delta)
 
     def _move_at(self, path, delta):
+        if not self._guard_edit():
+            return
         macro = self._current()
         if not macro:
             return
@@ -566,9 +741,11 @@ class ScriptPage(tk.Frame):
             return
         points = self.app.toggle_breakpoint(macro, target)
         player = self.app.player
-        if (player.running and player.state is not None
-                and player.state.macro_id == macro.id):
-            player.state.options.breakpoints = set(points)
+        if player.running and player.state is not None:
+            if macro.id == player.state.macro_id:
+                player.state.options.breakpoints = set(points)
+            else:
+                player.state.options.script_breakpoints[macro.id] = set(points)
         self._paint_row(target)
 
     def _open_logs(self):
@@ -589,7 +766,8 @@ class ScriptPage(tk.Frame):
         if not macro:
             messagebox.showinfo("导出脚本", "请先选择一条脚本。", parent=self.app.root)
             return
-        export_project(self.app, [macro], owner=macro.name)
+        export_project(self.app, [macro], owner=macro.name,
+                       all_macros=self.app.store.macros)
 
     def _collect_options(self, dry_run=False, step_mode=False):
         macro = self._current()
@@ -612,9 +790,51 @@ class ScriptPage(tk.Frame):
         except Exception:
             pass
         breakpoints = self.app.breakpoints_for(macro.id) if macro else set()
-        return RunOptions(dry_run=dry_run, step_mode=step_mode,
-                          failure_policy=policy, retry_count=retry_count,
-                          retry_delay=retry_delay, breakpoints=breakpoints)
+        script_breakpoints = {}
+        for item in self.app.store.macros:
+            pts = self.app.breakpoints_for(item.id)
+            if pts:
+                script_breakpoints[item.id] = set(pts)
+        def _limit(key, default, low, high):
+            try:
+                value = int(self.app.settings.get(key, default))
+            except (TypeError, ValueError):
+                value = default
+            return max(low, min(high, value))
+        return RunOptions(
+            dry_run=dry_run, step_mode=step_mode,
+            failure_policy=policy, retry_count=retry_count,
+            retry_delay=retry_delay, breakpoints=breakpoints,
+            script_breakpoints=script_breakpoints,
+            max_steps=_limit("max_steps", 100000, 100, 10000000),
+            max_while_iterations=_limit("max_while_iterations", 10000, 1, 10000000),
+            max_call_depth=_limit("max_call_depth", 8, 1, 100),
+            process_output_limit=_limit("process_output_limit", 65536, 1024, 10000000))
+
+    def _ask_root_args(self, macro):
+        """顶层脚本有必填且无默认值的参数时，运行前询问用户输入。"""
+        needed = [p for p in (macro.params or [])
+                  if p.get("required") and p.get("default") is None]
+        if not needed:
+            return {}
+        result = {}
+        for param in needed:
+            name = param.get("name", "")
+            type_name = param.get("type", "str")
+            prompt = "%s（%s）%s" % (
+                name, type_name,
+                "\n" + param.get("description") if param.get("description") else "")
+            show = "*" if param.get("sensitive") else None
+            raw = simpledialog.askstring(
+                "输入参数", prompt, parent=self.app.root, show=show)
+            if raw is None:
+                return None
+            try:
+                result[name] = expressions.coerce_param(raw, type_name, name)
+            except expressions.ExpressionError as exc:
+                messagebox.showerror("输入参数", str(exc), parent=self.app.root)
+                return None
+        return result
 
     def _start_run(self, dry_run=False, step_mode=False):
         if self.app.player.running:
@@ -622,6 +842,9 @@ class ScriptPage(tk.Frame):
         macro = self._current()
         if not macro or not macro.commands:
             messagebox.showinfo("运行脚本", "当前脚本还没有任何命令。", parent=self.app.root)
+            return False
+        args = self._ask_root_args(macro)
+        if args is None:
             return False
         try:
             binding = self.app.build_binding(macro)
@@ -631,7 +854,10 @@ class ScriptPage(tk.Frame):
         options = self._collect_options(dry_run=dry_run, step_mode=step_mode)
         self.app.stop_other_engines(except_="play")
         loop = LOOP_MAP.get(self.loop_box.get(), 1)
-        self.app.player.play(macro, loop, binding=binding, options=options)
+        self._run_root_id = macro.id
+        self._auto_view_child = False
+        self.app.player.play(macro, loop, binding=binding, options=options,
+                             scripts=self.app.store.macros, args=args)
         self._last_runtime_key = None
         self.reload()
         return True
@@ -686,11 +912,38 @@ class ScriptPage(tk.Frame):
             head = "干跑中" if state.options.dry_run else "运行中"
         progress = state.progress_text()
         text = head + (" · " + progress if progress else "")
-        return text if len(text) <= 54 else text[:53] + "…"
+        if (getattr(state, "current_script_id", "")
+                and state.current_script_id != state.macro_id):
+            names = [f.get("script_name", "") for f in getattr(state, "call_stack", [])]
+            chain = " → ".join(n for n in names if n)
+            if chain:
+                text += " · 栈：" + chain
+        return text if len(text) <= 60 else text[:59] + "…"
 
     def tick(self):
         player = self.app.player
         playing = player.running
+        state_any = player.state
+        if (playing and state_any is not None
+                and getattr(state_any, "call_stack", None)
+                and len(state_any.call_stack) > 1
+                and getattr(state_any, "current_script_id", "")
+                and state_any.current_script_id != self.selected_id):
+            target = self.app.store.get(state_any.current_script_id)
+            if target is not None and target.is_script:
+                self._auto_view_child = True
+                self.selected_id = target.id
+                self.selected_path = None
+                self.reload()
+                return
+        if not playing and self._auto_view_child:
+            self._auto_view_child = False
+            root = self.app.store.get(self._run_root_id) if self._run_root_id else None
+            if root is not None and root.is_script and root.id != self.selected_id:
+                self.selected_id = root.id
+                self.selected_path = None
+                self.reload()
+                return
         state = self._running_state()
         macro = self._current()
         current_path = tuple(state.current_path) if state and state.current_path else None
@@ -709,6 +962,8 @@ class ScriptPage(tk.Frame):
             playing, player.run_id, state.macro_id if state else None,
             current_path, player.paused, player.paused_reason,
             bool(state and state.waiting_window), player.mode,
+            getattr(state, "current_script_id", "") if state else "",
+            len(getattr(state, "call_stack", [])) if state else 0,
             progress, self.selected_id, self.selected_path,
             tuple(sorted(self.app.breakpoints_for(self.selected_id)))
             if self.selected_id else (),

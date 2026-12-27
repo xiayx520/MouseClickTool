@@ -12,6 +12,7 @@ from app.commands import count_commands
 from app.diagnostics import RunEvent
 from app.runner import (CommandExecutionError, RunOptions, RunState,
                         RunStoppedOnError, ScriptRunner)
+from app.version import APP_VERSION
 from tests.helpers import (FakeRuntime, FakeSleeper, join_thread,
                            make_screen_with_patches, make_template_array,
                            wait_until, write_png)
@@ -848,7 +849,7 @@ def test_build_run_start_detail_and_progress_text():
     state.current_summary = "移动到 (1, 2)"
     script_runner = ScriptRunner(rt)
     detail = script_runner.build_run_start_detail(state, "记事本")
-    assert detail["app_version"] == "1.1.0"
+    assert detail["app_version"] == APP_VERSION
     assert detail["macro_name"] == "测试脚本" and detail["mode"] == "dry_run"
     assert detail["binding"] == "记事本" and detail["total_commands"] == 4
     assert detail["options"]["failure_policy"] == "retry"

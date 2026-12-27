@@ -36,6 +36,10 @@ class ImportPlan:
     warnings: list = field(default_factory=list)
     fatal: bool = False
     conflict_policy: str = "rename"
+    # v1.2.0：子脚本依赖与重映射信息
+    scripts: list = field(default_factory=list)
+    dependencies: list = field(default_factory=list)
+    missing_scripts: list = field(default_factory=list)
 
     @property
     def valid_macros(self):
@@ -238,6 +242,55 @@ def _rewrite_refs(commands_list, mapping):
                 cmd["image"] = mapping[old]
 
 
+def _collect_call_targets(commands_list):
+    """返回命令树中 call.script_id 的有序去重列表（忽略空白）。"""
+    result = []
+    seen = set()
+    for _path, cmd, _depth in command_utils.flat_walk(commands_list):
+        if cmd.get("type") == "call":
+            target = str(cmd.get("script_id", "") or "").strip()
+            if target and target not in seen:
+                seen.add(target)
+                result.append(target)
+    return result
+
+
+def _rewrite_call_targets(commands_list, mapping):
+    """按 old_id -> new_id 批量重写 call.script_id。"""
+    for _path, cmd, _depth in command_utils.flat_walk(commands_list):
+        if cmd.get("type") == "call":
+            old = str(cmd.get("script_id", "") or "").strip()
+            if old and old in mapping and mapping[old]:
+                cmd["script_id"] = mapping[old]
+
+
+def _is_mapping_target_valid(commands_list, by_id, info_by_id, target_id):
+    return target_id in by_id and info_by_id.get(target_id, {}).get("valid", False)
+
+
+def _find_call_cycle_nodes(graph):
+    """返回有向图中所有处于循环调用中的节点集合。"""
+    state = {}
+    stack = []
+    cycle_nodes = set()
+
+    def dfs(node):
+        state[node] = 1
+        stack.append(node)
+        for target in graph.get(node, []):
+            if state.get(target, 0) == 0:
+                dfs(target)
+            elif state.get(target) == 1:
+                cycle_nodes.update(stack[stack.index(target):])
+        stack.pop()
+        state[node] = 2
+
+    for node in sorted(graph):
+        if state.get(node, 0) == 0:
+            dfs(node)
+    return cycle_nodes
+
+
 def _choose_target_ref(source_ref, blob, digest, policy, target_templates_dir,
                        reserved):
     name = source_ref[len(template_store.TEMPLATE_PREFIX):]
@@ -304,9 +357,11 @@ def inspect_import(path, data_dir=None, conflict_policy="rename", templates_dir=
             for index, raw_item in enumerate(raw_macros):
                 item_warnings = []
                 raw_name = raw_item.get("name") if isinstance(raw_item, dict) else ""
+                raw_id = raw_item.get("id") if isinstance(raw_item, dict) else ""
                 info = {"index": index, "name": str(raw_name or "未命名"), "kind": "record",
                         "command_count": 0, "valid": True, "errors": [],
-                        "warnings": [], "macro_index": None}
+                        "warnings": [], "macro_index": None,
+                        "original_id": str(raw_id or "")}
                 try:
                     normalized = storage.normalize_macro_dict(
                         raw_item, "macros[%d]" % index, templates_dir=staging_dir,
@@ -320,6 +375,7 @@ def inspect_import(path, data_dir=None, conflict_policy="rename", templates_dir=
                     continue
                 info["name"] = normalized.get("name") or "未命名"
                 info["kind"] = normalized.get("kind", "record")
+                info["original_id"] = normalized.get("id", "")
                 info["command_count"] = command_utils.count_commands(
                     normalized.get("commands", []))
                 # 模板缺失由后面的模板清单统一提示，去掉规范化阶段的重复告警
@@ -383,11 +439,17 @@ def inspect_import(path, data_dir=None, conflict_policy="rename", templates_dir=
             plan.templates = sorted(template_entries,
                                     key=lambda t: (t["status"] == "missing", t["name"].lower()))
 
-            valid_macros = []
+            # 单条校验：模板跳过依赖、命令树语法和运行时提示
+            id_counts = {}
+            for entry in entries:
+                info = entry["info"]
+                if info.get("original_id"):
+                    id_counts[info["original_id"]] = id_counts.get(info["original_id"], 0) + 1
+            candidates = {}
+            info_by_id = {}
             for entry in entries:
                 info, data, refs = entry["info"], entry["data"], entry["refs"]
-                if not info["valid"]:
-                    plan.items.append(info)
+                if not info["valid"] or data is None:
                     continue
                 skipped = [r for r in sorted(refs) if mapping.get(r, r) is None]
                 if skipped:
@@ -395,7 +457,6 @@ def inspect_import(path, data_dir=None, conflict_policy="rename", templates_dir=
                     info["errors"].append(
                         "依赖的模板存在同名冲突且已选择跳过：%s"
                         % "、".join(Path(r).name for r in skipped))
-                    plan.items.append(info)
                     continue
                 _rewrite_refs(data.get("commands", []), mapping)
                 for ref in sorted(refs):
@@ -406,7 +467,6 @@ def inspect_import(path, data_dir=None, conflict_policy="rename", templates_dir=
                 if errors:
                     info["valid"] = False
                     info["errors"].extend(errors)
-                    plan.items.append(info)
                     continue
                 runtime_errors, _rw = command_utils.validate_command_tree(
                     data.get("commands", []), runtime=True)
@@ -414,10 +474,145 @@ def inspect_import(path, data_dir=None, conflict_policy="rename", templates_dir=
                     message = "命令尚不完整：%s" % err
                     if message not in info["warnings"]:
                         info["warnings"].append(message)
-                info["macro_index"] = len(valid_macros)
-                valid_macros.append(data)
-                plan.items.append(info)
+                orig_id = data.get("id", "")
+                if not orig_id:
+                    orig_id = uuid.uuid4().hex[:12]
+                    data["id"] = orig_id
+                    info["original_id"] = orig_id
+                if id_counts.get(orig_id, 0) > 1:
+                    info["valid"] = False
+                    info["errors"].append("项目包中存在重复的脚本 id：%s" % orig_id)
+                    continue
+                info["dependencies"] = []
+                candidates[orig_id] = data
+                info_by_id[orig_id] = info
 
+            # 建立包内 id 索引（包含无效条目），用于给出缺失/无效依赖原因
+            known_entries = {}
+            for entry in entries:
+                info = entry["info"]
+                orig_id = info.get("original_id", "")
+                if orig_id:
+                    known_entries.setdefault(orig_id, info)
+            targets_map = {
+                orig_id: _collect_call_targets(data.get("commands", []))
+                for orig_id, data in candidates.items()
+            }
+
+            # 依赖缺失或指向无效条目时级联失效
+            active = dict(candidates)
+            changed = True
+            while changed:
+                changed = False
+                for orig_id in list(active):
+                    info = info_by_id[orig_id]
+                    if not info["valid"]:
+                        active.pop(orig_id, None)
+                        continue
+                    missing_targets = []
+                    invalid_targets = []
+                    missing_ids = []
+                    for target in targets_map.get(orig_id, []):
+                        target_info = known_entries.get(target)
+                        if target_info is None:
+                            missing_ids.append(target)
+                        elif target not in active or not info_by_id.get(target, {}).get("valid"):
+                            invalid_targets.append((target, target_info))
+                    if missing_ids:
+                        for target in missing_ids:
+                            plan.missing_scripts.append({
+                                "id": target, "name": "",
+                                "referenced_by": info.get("name", ""),
+                                "referenced_by_id": orig_id,
+                            })
+                            info["errors"].append("缺少依赖的子脚本：%s" % target)
+                        info["valid"] = False
+                        active.pop(orig_id, None)
+                        changed = True
+                        continue
+                    if invalid_targets:
+                        for target, target_info in invalid_targets:
+                            label = target_info.get("name", target)
+                            info["errors"].append(
+                                "依赖的子脚本无效：%s（%s）" % (label, target))
+                        info["valid"] = False
+                        active.pop(orig_id, None)
+                        changed = True
+                        continue
+
+            # 静态调用环检测（仅在当前有效条目组成的图上检测），随后再次级联失效
+            graph = {
+                orig_id: [t for t in targets_map.get(orig_id, []) if t in active]
+                for orig_id in active
+            }
+            cycle_nodes = _find_call_cycle_nodes(graph)
+            if cycle_nodes:
+                cycle_names = "、".join(
+                    str(info_by_id[n].get("name", n)) for n in sorted(cycle_nodes))
+                for orig_id in sorted(cycle_nodes):
+                    info = info_by_id[orig_id]
+                    info["valid"] = False
+                    info["errors"].append("子脚本存在循环调用：%s" % cycle_names)
+                    active.pop(orig_id, None)
+                changed = True
+                while changed:
+                    changed = False
+                    for orig_id in list(active):
+                        info = info_by_id[orig_id]
+                        invalid_targets = []
+                        for target in targets_map.get(orig_id, []):
+                            target_info = known_entries.get(target)
+                            if target not in active or not info_by_id.get(target, {}).get("valid"):
+                                invalid_targets.append((target, target_info or {}))
+                        if invalid_targets:
+                            for target, target_info in invalid_targets:
+                                info["errors"].append(
+                                    "依赖的子脚本无效：%s（%s）" % (
+                                        target_info.get("name", target), target))
+                            info["valid"] = False
+                            active.pop(orig_id, None)
+                            changed = True
+
+            # 为全部有效条目分配新的本地 id，并批量重映射包内 call 引用
+            id_mapping = {orig_id: uuid.uuid4().hex[:12] for orig_id in active}
+            for orig_id, data in active.items():
+                data["id"] = id_mapping[orig_id]
+                _rewrite_call_targets(data.get("commands", []), id_mapping)
+                info = info_by_id[orig_id]
+                info["id"] = id_mapping[orig_id]
+                info["dependencies"] = [
+                    {"id": t, "new_id": id_mapping.get(t, ""),
+                     "name": active[t].get("name", "") if t in active else ""}
+                    for t in targets_map.get(orig_id, [])
+                ]
+                plan.scripts.append({
+                    "id": data["id"], "original_id": orig_id,
+                    "name": data.get("name", ""), "kind": data.get("kind", "script"),
+                    "depends_on": [id_mapping[t] for t in targets_map.get(orig_id, [])
+                                   if t in id_mapping],
+                })
+            for orig_id, data in active.items():
+                for target in targets_map.get(orig_id, []):
+                    if target in active:
+                        plan.dependencies.append({
+                            "from": data["id"],
+                            "from_name": data.get("name", ""),
+                            "to": active[target]["id"],
+                            "to_name": active[target].get("name", ""),
+                        })
+
+            # 按输入顺序产出导入项与有效宏
+            valid_macros = []
+            for entry in entries:
+                info, data = entry["info"], entry["data"]
+                if info["valid"] and data is not None and info.get("original_id") in id_mapping:
+                    info["macro_index"] = len(valid_macros)
+                    valid_macros.append(data)
+                elif info["valid"]:
+                    info["valid"] = False
+                    if not info["errors"]:
+                        info["errors"].append("脚本依赖校验未通过")
+                plan.items.append(info)
             plan.macros = valid_macros
             if not plan.macros and not any(t["status"] in ("new", "reuse", "conflict_rename")
                                            for t in plan.templates):
@@ -469,8 +664,17 @@ def apply_import(store, plan):
         for tpl in plan.templates:
             if tpl["status"] == "reuse" and tpl["target_ref"]:
                 reused_refs.append(tpl["target_ref"])
-        macros = [Macro.from_dict(item) for item in plan.macros]
-        imported = store.add_imported(macros, force_backup=True)
+        data_list = [copy.deepcopy(dict(item)) for item in plan.macros]
+        existing_ids = {m.id for m in store.macros}
+        if any(item.get("id") in existing_ids for item in data_list):
+            # 同一计划重复导入或与本地已有脚本 id 冲突时，整包重新映射并同步 call 引用
+            mapping = {item.get("id"): uuid.uuid4().hex[:12] for item in data_list}
+            for item in data_list:
+                old_id = item.get("id")
+                item["id"] = mapping.get(old_id, uuid.uuid4().hex[:12])
+                _rewrite_call_targets(item.get("commands", []), mapping)
+        macros = [Macro.from_dict(item) for item in data_list]
+        imported = store.add_imported(macros, force_backup=True, remap_ids=False)
         return {"imported": imported, "templates_added": added_refs,
                 "templates_reused": sorted(set(reused_refs)),
                 "warnings": list(plan.warnings)}
@@ -485,13 +689,68 @@ def apply_import(store, plan):
         raise storage.DataFileError("导入失败：%s" % exc)
 
 
-def prepare_export(macros, templates_dir=None):
-    """规范化待导出宏并收集模板，返回预览所需信息。"""
+def prepare_export(macros, templates_dir=None, all_macros=None):
+    """规范化待导出宏，递归收集子脚本闭包与模板，返回预览所需信息。"""
     target_templates_dir = Path(templates_dir) if templates_dir else config.TEMPLATES_DIR
-    raw_doc = {"macros": [_macro_dict(m) for m in macros]}
+    selected = []
+    for macro in macros or []:
+        data = _macro_dict(macro)
+        if not data.get("id"):
+            data["id"] = uuid.uuid4().hex[:12]
+        selected.append(data)
+    pool_source = all_macros if all_macros is not None else macros
+    pool = {}
+    for macro in pool_source or []:
+        data = _macro_dict(macro)
+        mid = str(data.get("id") or "")
+        if mid:
+            pool[mid] = data
+    for data in selected:
+        pool.setdefault(str(data["id"]), data)
+
+    included = []
+    included_ids = set()
+    queued_ids = set()
+    queue = []
+    for data in selected:
+        mid = str(data.get("id"))
+        if mid in queued_ids:
+            continue
+        queued_ids.add(mid)
+        queue.append(data)
+    missing_scripts = []
+    missing_seen = set()
+    export_warnings = []
+    while queue:
+        data = queue.pop(0)
+        mid = str(data.get("id") or "")
+        if mid in included_ids:
+            continue
+        included_ids.add(mid)
+        included.append(data)
+        for target in _collect_call_targets(data.get("commands", [])):
+            if target in included_ids or target in queued_ids:
+                continue
+            dependency = pool.get(target)
+            if dependency is None:
+                if target not in missing_seen:
+                    missing_seen.add(target)
+                    missing_scripts.append({
+                        "id": target, "name": "",
+                        "referenced_by": data.get("name", ""),
+                        "referenced_by_id": mid,
+                    })
+                    export_warnings.append(
+                        "导出时缺少子脚本：%s（%s）" % (data.get("name", "未命名"), target))
+                continue
+            queued_ids.add(target)
+            queue.append(copy.deepcopy(dependency))
+
+    raw_doc = {"macros": included}
     warnings = []
     doc = storage.migrate_macros_document(
         raw_doc, templates_dir=target_templates_dir, warnings=warnings)
+    warnings.extend(export_warnings)
     refs = set()
     for macro in doc.get("macros", []):
         refs.update(_collect_refs(macro.get("commands", [])))
@@ -509,19 +768,38 @@ def prepare_export(macros, templates_dir=None):
             "size": blob_size, "_path": path,
         })
     return {"document": doc, "templates": templates, "missing": missing,
-            "warnings": warnings}
+            "warnings": warnings, "missing_scripts": missing_scripts}
 
 
-def export_package(macros, path, app_version=APP_VERSION, templates_dir=None):
-    """导出选中的宏/脚本及其引用模板为 .ldq 项目包。"""
+def export_package(macros, path, app_version=APP_VERSION, templates_dir=None,
+                   all_macros=None):
+    """导出选中的宏/脚本及其引用的子脚本闭包和模板为 .ldq 项目包。"""
     if not macros:
         raise storage.DataFileError("没有可导出的宏或脚本")
     path = Path(path)
-    prepared = prepare_export(macros, templates_dir=templates_dir)
+    prepared = prepare_export(macros, templates_dir=templates_dir,
+                              all_macros=all_macros)
     doc = prepared["document"]
     templates = prepared["templates"]
     template_dir = Path(templates_dir) if templates_dir else config.TEMPLATES_DIR
     created_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    scripts_manifest = []
+    dependencies = []
+    for macro in doc.get("macros", []):
+        targets = _collect_call_targets(macro.get("commands", []))
+        scripts_manifest.append({
+            "id": macro.get("id"),
+            "name": macro.get("name"),
+            "kind": macro.get("kind"),
+            "depends_on": targets,
+        })
+        for target in targets:
+            dependencies.append({
+                "from": macro.get("id"),
+                "from_name": macro.get("name"),
+                "to": target,
+            })
+    missing_scripts = list(prepared.get("missing_scripts", []))
     manifest = {
         "format": PACKAGE_FORMAT,
         "format_version": PACKAGE_FORMAT_VERSION,
@@ -530,11 +808,15 @@ def export_package(macros, path, app_version=APP_VERSION, templates_dir=None):
         "entry": {
             "macro_count": len(doc["macros"]),
             "script_count": sum(1 for m in doc["macros"] if m.get("kind") == "script"),
+            "dependency_count": len(dependencies),
         },
         "macros": [
             {"id": m.get("id"), "name": m.get("name"), "kind": m.get("kind")}
             for m in doc["macros"]
         ],
+        "scripts": scripts_manifest,
+        "dependencies": dependencies,
+        "missing_scripts": missing_scripts,
         "templates": [
             {"path": t["ref"], "sha256": t["sha256"], "size": t["size"]}
             for t in templates
@@ -570,5 +852,6 @@ def export_package(macros, path, app_version=APP_VERSION, templates_dir=None):
         "path": str(path), "manifest": manifest,
         "templates": [t["ref"] for t in templates],
         "missing": list(prepared["missing"]),
+        "missing_scripts": missing_scripts,
         "warnings": list(prepared["warnings"]),
     }

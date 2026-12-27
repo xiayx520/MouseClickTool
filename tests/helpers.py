@@ -6,7 +6,8 @@ import numpy as np
 from PIL import Image
 
 from app import vision
-from app.runtime import InputDriver, Runtime, ScreenProvider, Sleeper, WindowProvider
+from app.runtime import (ClipboardProvider, InputDriver, ProcessProvider, Runtime,
+                         ScreenProvider, Sleeper, WindowProvider)
 
 
 class FakeInput(InputDriver):
@@ -154,13 +155,57 @@ class FakeSleeper(Sleeper):
             time.sleep(min(0.003, max(0.0, float(seconds))))
 
 
+class FakeClipboard(ClipboardProvider):
+    def __init__(self, text=""):
+        self.text = text
+        self.sets = []
+        self.gets = 0
+        self.fail_get = None
+        self.fail_set = None
+
+    def get_text(self):
+        self.gets += 1
+        if self.fail_get:
+            raise RuntimeError(self.fail_get)
+        return self.text
+
+    def set_text(self, text):
+        if self.fail_set:
+            raise RuntimeError(self.fail_set)
+        self.sets.append(text)
+        self.text = "" if text is None else str(text)
+
+
+class FakeProcess(ProcessProvider):
+    def __init__(self):
+        self.calls = []
+        self.result = None
+        self.error = None
+
+    def run(self, path, args=None, cwd=None, wait=True, timeout=30.0,
+            stop_event=None, output_limit=65536):
+        call = {"path": path, "args": list(args or []), "cwd": cwd,
+                "wait": wait, "timeout": timeout, "output_limit": output_limit}
+        self.calls.append(call)
+        if self.error:
+            raise self.error
+        base = {"pid": 123, "returncode": 0, "stdout": "",
+                "truncated": False, "timed_out": False, "stopped": False}
+        if self.result:
+            base.update(self.result)
+        return base
+
+
 class FakeRuntime(Runtime):
     def __init__(self, screen=None, blocking=False):
         self.input = FakeInput()
         self.screen = FakeScreen(screen)
         self.window = FakeWindow()
         self.sleeper = FakeSleeper(blocking=blocking)
-        super().__init__(self.input, self.screen, self.window, self.sleeper)
+        self.clipboard = FakeClipboard()
+        self.process = FakeProcess()
+        super().__init__(self.input, self.screen, self.window, self.sleeper,
+                         self.clipboard, self.process)
 
 
 def make_template_array(color=(220, 40, 40), size=(8, 6)):

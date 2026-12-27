@@ -22,6 +22,9 @@ class Macro:
     events: list = field(default_factory=list)
     commands: list = field(default_factory=list)
     kind: str = "record"
+    group: str = ""
+    description: str = ""
+    params: list = field(default_factory=list)
     window_title: str = ""
     window_x: int = 0
     window_y: int = 0
@@ -45,6 +48,9 @@ class Macro:
             events=list(data.get("events", []) or []),
             commands=commands,
             kind=kind if kind in ("record", "script") else "record",
+            group=str(data.get("group", "") or ""),
+            description=str(data.get("description", "") or ""),
+            params=list(data.get("params", []) or []),
             window_title=str(data.get("window_title", "") or ""),
             window_x=int(data.get("window_x", 0) or 0),
             window_y=int(data.get("window_y", 0) or 0),
@@ -130,7 +136,8 @@ class MacroStore:
         return macro
 
     def add_script(self, name, commands=None, window_title="", window_x=0,
-                   window_y=0, window_anchor_valid=True):
+                   window_y=0, window_anchor_valid=True, group="",
+                   description="", params=None):
         """新建一条脚本宏（积木命令）。"""
         macro = Macro(
             id=uuid.uuid4().hex[:12],
@@ -140,6 +147,9 @@ class MacroStore:
             events=[],
             commands=commands or [],
             kind="script",
+            group=str(group or ""),
+            description=str(description or ""),
+            params=list(params or []),
             window_title=window_title,
             window_x=int(window_x),
             window_y=int(window_y),
@@ -149,13 +159,20 @@ class MacroStore:
         self.save()
         return macro
 
-    def add_imported(self, macros, force_backup=True):
-        """批量加入已校验的导入宏（会为每条重新分配本地 id）。"""
+    def add_imported(self, macros, force_backup=True, remap_ids=True):
+        """批量加入已校验的导入宏。
+
+        remap_ids=True 时为每条重新分配本地 id（兼容旧调用）；
+        项目包 v3 已在导入计划中完成整包 ID 重映射，传 False 保留计划中的 id。
+        """
         existing_names = {m.name for m in self.macros}
+        existing_ids = {m.id for m in self.macros}
         added = []
         for macro in macros:
             data = macro.to_dict() if hasattr(macro, "to_dict") else dict(macro)
-            data["id"] = uuid.uuid4().hex[:12]
+            if remap_ids or not data.get("id") or data.get("id") in existing_ids:
+                data["id"] = uuid.uuid4().hex[:12]
+            existing_ids.add(data["id"])
             data["name"] = _unique_name(existing_names, data.get("name") or "导入脚本")
             existing_names.add(data["name"])
             added.append(Macro.from_dict(data))
@@ -194,6 +211,42 @@ class MacroStore:
             self.save()
         return macro
 
+    def update_meta(self, macro_id, name=None, group=None, description=None,
+                    params=None):
+        """更新名称、分组、描述与参数声明并保存。"""
+        macro = self.get(macro_id)
+        if not macro:
+            return None
+        if name is not None:
+            macro.name = name
+        if group is not None:
+            macro.group = group
+        if description is not None:
+            macro.description = description
+        if params is not None:
+            macro.params = list(params)
+        self.save()
+        return macro
+
+    def scripts(self):
+        return [m for m in self.macros if m.is_script]
+
+    def groups(self):
+        return sorted({m.group for m in self.macros if m.group})
+
+    def rename_group(self, old, new):
+        changed = 0
+        for macro in self.macros:
+            if macro.group == old:
+                macro.group = new
+                changed += 1
+        if changed:
+            self.save()
+        return changed
+
+    def clear_group(self, name):
+        return self.rename_group(name, "")
+
     def import_file(self, path):
         """兼容旧调用：按导入计划导入旧 JSON / 新项目包，返回导入的 Macro 列表。"""
         from . import package
@@ -209,7 +262,7 @@ class MacroStore:
     def export_file(self, macro, path):
         """兼容旧调用：导出单个项目包（推荐统一走 package.export_package）。"""
         from . import package
-        return package.export_package([macro], path)
+        return package.export_package([macro], path, all_macros=self.macros)
 
 
 def _unique_name(existing, name):

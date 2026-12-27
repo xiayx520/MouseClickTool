@@ -66,6 +66,11 @@ DEFAULT_SETTINGS = {
     "failure_policy": "stop",   # stop / continue / retry
     "retry_count": 2,
     "retry_delay": 0.5,
+    # v1.2.0 运行保护与外部进程配置
+    "max_steps": 100000,            # 单次运行最多执行的命令步数
+    "max_while_iterations": 10000,  # 单个 While 循环最多迭代次数
+    "max_call_depth": 8,            # 子脚本最大调用深度
+    "process_output_limit": 65536,  # 子进程输出入变量时的最大字符数
 }
 
 

@@ -9,7 +9,7 @@ omit =
     app/input_keys.py
 
 [report]
-fail_under = 70
+fail_under = 75
 show_missing = True
 skip_covered = True
 exclude_lines =

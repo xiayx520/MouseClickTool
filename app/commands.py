@@ -22,25 +22,24 @@ from .command_registry import (  # noqa: F401  (兼容旧调用方)
     MODIFIER_DISPLAY,
     MODIFIER_NAMES,
     _basename,
+    branches_for,
+    default_args,
     describe,
+    is_container,
     log_summary,
     type_label,
     validate_command,
     validate_command_tree,
+    validate_runtime,
 )
 
 
 def new_command(cmd_type):
     """按类型生成一条带默认值的命令。"""
-    spec = COMMAND_SPECS[cmd_type]
     cmd = {"type": cmd_type}
-    for field in spec["fields"]:
-        cmd[field["key"]] = field["default"]
-    if cmd_type == "loop":
-        cmd["children"] = []
-    elif cmd_type == "if":
-        cmd["then"] = []
-        cmd["else"] = []
+    cmd.update(default_args(cmd_type))
+    for branch, _label in branches_for(cmd_type):
+        cmd[branch] = []
     return cmd
 
 
@@ -48,13 +47,8 @@ def new_command(cmd_type):
 
 def branch_lists(cmd):
     """容器命令的子列表 [(分支名, 列表引用), ...]。"""
-    t = cmd.get("type")
-    if t == "loop":
-        return [("children", cmd.setdefault("children", []))]
-    if t == "if":
-        return [("then", cmd.setdefault("then", [])),
-                ("else", cmd.setdefault("else", []))]
-    return []
+    return [(branch, cmd.setdefault(branch, []))
+            for branch, _label in branches_for(cmd.get("type"))]
 
 
 def container_branches(cmds):
@@ -64,17 +58,16 @@ def container_branches(cmds):
     def walk(items, base, depth):
         for i, cmd in enumerate(items):
             node_path = base + (i,)
-            if cmd.get("type") == "loop":
-                label = "  " * depth + "循环（第 %d 条）" % (i + 1)
-                result.append((label, node_path + ("children",)))
-                walk(cmd.get("children", []), node_path + ("children",), depth + 1)
-            elif cmd.get("type") == "if":
-                label = "  " * depth + "条件判断（第 %d 条）· 成立时" % (i + 1)
-                result.append((label, node_path + ("then",)))
-                walk(cmd.get("then", []), node_path + ("then",), depth + 1)
-                label = "  " * depth + "条件判断（第 %d 条）· 不成立时" % (i + 1)
-                result.append((label, node_path + ("else",)))
-                walk(cmd.get("else", []), node_path + ("else",), depth + 1)
+            cmd_type = cmd.get("type")
+            title = {
+                "loop": "循环", "while": "当循环", "if": "条件判断",
+                "if_expr": "表达式条件",
+            }.get(cmd_type, type_label(cmd_type))
+            for branch, branch_label in branches_for(cmd_type):
+                label = "  " * depth + "%s（第 %d 条）· %s" % (
+                    title, i + 1, branch_label)
+                result.append((label, node_path + (branch,)))
+                walk(cmd.get(branch, []), node_path + (branch,), depth + 1)
 
     walk(cmds, (), 0)
     return result

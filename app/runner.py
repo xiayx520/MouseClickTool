@@ -1,5 +1,6 @@
-"""脚本与录制事件执行器：调试控制、干跑、失败策略和命令级事件。"""
+"""脚本与录制事件执行器：调试控制、干跑、失败策略、变量、控制流和子脚本调用。"""
 
+import copy
 import logging
 import os
 import shlex
@@ -9,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from . import command_registry, template_store, vision
+from . import command_registry, expressions, template_store, vision
 from .diagnostics import RunEvent
 from .input_keys import key_from_event
 from .version import APP_VERSION
@@ -25,6 +26,24 @@ class RunStoppedOnError(Exception):
     """失败策略为 stop 时，用于中断整次运行。"""
 
 
+class _ControlSignal(Exception):
+    """控制流信号：不参与失败重试，也不记录为命令错误。"""
+
+
+class BreakLoop(_ControlSignal):
+    pass
+
+
+class ContinueLoop(_ControlSignal):
+    pass
+
+
+class ReturnSignal(_ControlSignal):
+    def __init__(self, value=None):
+        super().__init__("return")
+        self.value = value
+
+
 @dataclass
 class RunOptions:
     dry_run: bool = False
@@ -34,6 +53,12 @@ class RunOptions:
     retry_count: int = 0
     retry_delay: float = 0.0
     breakpoints: set = field(default_factory=set)
+    # v1.2.0：子脚本断点（script_id -> 相对路径集合）与运行保护上限
+    script_breakpoints: dict = field(default_factory=dict)
+    max_steps: int = 100000
+    max_call_depth: int = 8
+    max_while_iterations: int = 10000
+    process_output_limit: int = 65536
 
     def __post_init__(self):
         self.breakpoints = set(tuple(p) for p in (self.breakpoints or ()))
@@ -41,6 +66,16 @@ class RunOptions:
             self.failure_policy = "stop"
         self.retry_count = max(0, min(10, int(self.retry_count or 0)))
         self.retry_delay = max(0.0, float(self.retry_delay or 0.0))
+        normalized = {}
+        for script_id, paths in (self.script_breakpoints or {}).items():
+            normalized[str(script_id)] = set(tuple(p) for p in (paths or ()))
+        self.script_breakpoints = normalized
+        self.max_steps = max(100, int(100000 if self.max_steps is None else self.max_steps))
+        self.max_call_depth = max(1, int(8 if self.max_call_depth is None else self.max_call_depth))
+        self.max_while_iterations = max(
+            1, int(10000 if self.max_while_iterations is None else self.max_while_iterations))
+        self.process_output_limit = max(
+            1024, int(65536 if self.process_output_limit is None else self.process_output_limit))
 
     @property
     def mode(self):
@@ -54,6 +89,12 @@ class RunOptions:
             "retry_count": self.retry_count,
             "retry_delay": self.retry_delay,
             "breakpoint_count": len(self.breakpoints),
+            "script_breakpoint_count": sum(
+                len(v) for v in self.script_breakpoints.values()),
+            "max_steps": self.max_steps,
+            "max_call_depth": self.max_call_depth,
+            "max_while_iterations": self.max_while_iterations,
+            "process_output_limit": self.process_output_limit,
         }
 
 
@@ -79,6 +120,15 @@ class RunState:
     step_once: bool = False
     exit_reason: str = ""
     status: str = "running"
+    # v1.2.0：顶层参数、调用栈、变量帧与返回值
+    macro_params: list = field(default_factory=list)
+    root_args: dict = field(default_factory=dict)
+    call_stack: list = field(default_factory=list)
+    var_scopes: list = field(default_factory=list)
+    current_script_id: str = ""
+    current_script_name: str = ""
+    returned: bool = False
+    return_value: object = None
 
     @property
     def dry_run(self):
@@ -88,12 +138,17 @@ class RunState:
     def paused(self):
         return self.pause_event.is_set()
 
+    def call_depth(self):
+        return max(0, len(self.call_stack) - 1)
+
     def progress_text(self):
         parts = []
         if self.options.dry_run:
             parts.append("干跑")
         if self.step_count:
             parts.append("第 %d 步" % self.step_count)
+        if self.call_stack and len(self.call_stack) > 1:
+            parts.append("调用深度 %d" % (len(self.call_stack) - 1))
         if self.loop_stack:
             record = None
             for item in reversed(self.loop_stack):
@@ -124,6 +179,34 @@ class ScriptRunner:
         self.state = None
         self._seq = 0
         self._seq_lock = threading.Lock()
+        self._scripts = {}
+
+    # ------------------------------------------------------------ 脚本快照
+    def set_scripts(self, scripts):
+        """保存全部脚本的深拷贝快照，供 call 命令按 id 查找。"""
+        result = {}
+        for item in scripts or []:
+            if hasattr(item, "to_dict"):
+                data = item.to_dict()
+            elif isinstance(item, dict):
+                data = item
+            else:
+                continue
+            script_id = str(data.get("id", "") or "")
+            if not script_id:
+                continue
+            result[script_id] = {
+                "id": script_id,
+                "name": str(data.get("name", "") or ""),
+                "commands": copy.deepcopy(data.get("commands", []) or []),
+                "params": copy.deepcopy(data.get("params", []) or []),
+            }
+        self._scripts = result
+        return result
+
+    def register_script(self, script):
+        """增量登记单个脚本（直接调用 runner 的测试/兼容入口）。"""
+        self.set_scripts(list(self._scripts.values()) + [script])
 
     # ------------------------------------------------------------ 事件
     def attach(self, state):
@@ -142,6 +225,11 @@ class ScriptRunner:
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
+        extra = dict(detail or {})
+        extra.setdefault("script_id", state.current_script_id or state.macro_id)
+        extra.setdefault("call_depth", state.call_depth())
+        extra.setdefault("call_stack",
+                         [frame.get("script_id", "") for frame in state.call_stack])
         ev = RunEvent(
             kind=kind, run_id=state.run_id, seq=seq,
             ts=time.time(), level=level,
@@ -151,7 +239,7 @@ class ScriptRunner:
             path=list(state.current_path if path is None else path),
             command_type=command_type or state.current_type,
             summary=summary, status=status, elapsed_ms=int(elapsed_ms),
-            attempt=attempt, detail=dict(detail or {}),
+            attempt=attempt, detail=extra,
         )
         self._deliver(ev)
         return ev
@@ -178,16 +266,80 @@ class ScriptRunner:
             except Exception:
                 LOGGER.exception("错误回调失败")
 
+    # ------------------------------------------------------------ 变量作用域
+    def _env_for(self, scope, state):
+        record = state.loop_stack[-1] if state.loop_stack else None
+        iteration = int(record.get("current", 0) or 0) if record else 0
+        return scope.env({"loop_iteration": iteration})
+
+    def _current_scope(self, state):
+        if not state.var_scopes:
+            scope = expressions.VariableScope(
+                state.macro_id, state.macro_name, 0)
+            scope.builtins["run_id"] = state.run_id
+            scope.init_params(state.macro_params, state.root_args or {})
+            state.var_scopes.append(scope)
+        return state.var_scopes[-1]
+
+    def _current_loop_depth(self, state):
+        base = state.call_stack[-1].get("loop_base", 0) if state.call_stack else 0
+        return max(0, len(state.loop_stack) - base)
+
+    def _new_scope(self, state, script_id, script_name, params, args, depth):
+        scope = expressions.VariableScope(script_id, script_name, depth)
+        scope.builtins["run_id"] = state.run_id
+        scope.init_params(params, args)
+        return scope
+
+    def _eval_expr(self, expression, state, where="表达式"):
+        scope = self._current_scope(state)
+        try:
+            return expressions.evaluate(str(expression), self._env_for(scope, state))
+        except expressions.ExpressionError as exc:
+            raise CommandExecutionError("%s错误：%s" % (where, exc))
+
     # ------------------------------------------------------------ 入口
     def run_commands(self, commands, state, cycle=1):
         self.attach(state)
         state.cycle = cycle
+        state.returned = False
+        state.return_value = None
+        state.var_scopes = []
+        state.call_stack = [{
+            "script_id": state.macro_id,
+            "script_name": state.macro_name,
+            "call_path": [],
+            "loop_base": 0,
+        }]
+        state.current_script_id = state.macro_id
+        state.current_script_name = state.macro_name
+        try:
+            self._current_scope(state)
+        except expressions.ExpressionError as exc:
+            message = "脚本参数初始化失败：%s" % exc
+            state.status = "failed"
+            state.exit_reason = message
+            self._report_error(message)
+            return message
         try:
             self._exec_block(commands, (), state)
+        except ReturnSignal as sig:
+            # 顶层 return：正常结束本次运行（含外层循环）
+            state.returned = True
+            state.return_value = sig.value
+            state.exit_reason = ""
+            if state.stop_event.is_set():
+                state.status = "stopped"
+                state.exit_reason = "用户停止"
+            return state.exit_reason
         except RunStoppedOnError as exc:
             state.status = "failed"
             state.exit_reason = str(exc)
             return state.exit_reason
+        finally:
+            if state.call_stack:
+                state.current_script_id = state.macro_id
+                state.current_script_name = state.macro_name
         if state.stop_event.is_set():
             state.status = "stopped"
             state.exit_reason = "用户停止"
@@ -226,12 +378,21 @@ class ScriptRunner:
             self.sleeper.tick(0.02)
         return not state.stop_event.is_set()
 
+    def _breakpoints_for(self, state):
+        if state.call_stack:
+            script_id = state.call_stack[-1].get("script_id", "")
+        else:
+            script_id = state.macro_id
+        if script_id and script_id != state.macro_id:
+            return state.options.script_breakpoints.get(script_id, set())
+        return state.options.breakpoints
+
     def _before_command(self, path, cmd, state):
         if state.stop_event.is_set():
             return False
         options = state.options
         reason = ""
-        if tuple(path) in options.breakpoints:
+        if tuple(path) in self._breakpoints_for(state):
             reason = "breakpoint"
         elif options.step_mode and not state.step_once:
             reason = "step"
@@ -342,12 +503,21 @@ class ScriptRunner:
         step_no = state.step_count
         summary = command_registry.log_summary(cmd) if isinstance(cmd, dict) else "无效命令"
         cmd_type = cmd.get("type", "") if isinstance(cmd, dict) else ""
+        if state.step_count > options.max_steps:
+            message = "命令「%s」执行失败：超过最大步数限制（%d 步）" % (
+                command_registry.type_label(cmd_type), options.max_steps)
+            self._emit("error", level="error", path=path, command_type=cmd_type,
+                       summary="超过最大步数限制", status="error",
+                       detail={"step": step_no, "error": message,
+                               "path": list(path)})
+            self._report_error(message)
+            state.exit_reason = message
+            raise RunStoppedOnError(message)
         self._emit("command_start", summary=summary, path=path,
                    command_type=cmd_type,
                    detail={"step": step_no, "path": list(path)})
         started = time.perf_counter()
         attempts = 1 + options.retry_count if options.failure_policy == "retry" else 1
-        last_message = ""
         for attempt in range(1, attempts + 1):
             if state.stop_event.is_set():
                 self._emit("command_end", status="stopped", path=path,
@@ -371,6 +541,15 @@ class ScriptRunner:
                            elapsed_ms=(time.perf_counter() - started) * 1000,
                            attempt=attempt, detail=detail)
                 return "ok"
+            except _ControlSignal as sig:
+                detail = {"step": step_no, "control": type(sig).__name__}
+                if isinstance(sig, ReturnSignal):
+                    detail["has_value"] = sig.value is not None
+                self._emit("command_end", status="ok", path=path,
+                           command_type=cmd_type, summary=summary,
+                           elapsed_ms=(time.perf_counter() - started) * 1000,
+                           attempt=attempt, detail=detail)
+                raise
             except RunStoppedOnError:
                 raise
             except Exception as exc:
@@ -378,7 +557,6 @@ class ScriptRunner:
                     return "stopped"
                 message = "命令「%s」执行失败：%s" % (
                     command_registry.type_label(cmd_type), exc)
-                last_message = message
                 if attempt < attempts:
                     self._emit("retry", level="warning", path=path,
                                command_type=cmd_type,
@@ -405,19 +583,41 @@ class ScriptRunner:
                 raise RunStoppedOnError(message)
         return "stopped"
 
+    def _resolve_command_fields(self, cmd, state):
+        """对所有非 RAW 标量字段做 ${...} 模板解析并按字段类型转值。"""
+        cmd_type = cmd.get("type")
+        spec = command_registry.get_spec(cmd_type) or {}
+        resolved = dict(cmd)
+        scope = self._current_scope(state)
+        env = self._env_for(scope, state)
+        for field in spec.get("fields", []):
+            key = field["key"]
+            if key in command_registry.RAW_FIELD_KEYS:
+                continue
+            value = cmd.get(key, field.get("default"))
+            if isinstance(value, str) and "${" in value:
+                try:
+                    resolved[key] = expressions.resolve_field(
+                        value, field.get("kind", "str"), env, key)
+                except expressions.ExpressionError as exc:
+                    raise CommandExecutionError("字段 %s 解析失败：%s" % (key, exc))
+        return resolved
+
     def _dispatch_command(self, cmd, path, state):
         if not isinstance(cmd, dict):
             raise CommandExecutionError("命令必须是对象")
-        command_registry.validate_runtime(cmd)
+        resolved = self._resolve_command_fields(cmd, state)
+        command_registry.validate_runtime(
+            resolved, loop_depth=self._current_loop_depth(state))
         if not self._wait_ready(state):
             return
-        cmd_type = cmd.get("type")
+        cmd_type = resolved.get("type")
         handler_name = command_registry.handler_for(cmd_type)
         handler = getattr(self, handler_name, None) if handler_name else None
         if handler is None:
             raise CommandExecutionError("未实现的命令类型：%s" % cmd_type)
         ox, oy = self._current_offset(state)
-        handler(cmd, path, state, ox, oy)
+        handler(resolved, path, state, ox, oy)
 
     # ------------------------------------------------------------ 各命令处理
     def _cmd_move(self, cmd, path, state, ox, oy):
@@ -458,10 +658,233 @@ class ScriptRunner:
         if not self._sleep(seconds, state):
             return
 
-    def _cmd_run(self, cmd, path, state, ox, oy):
-        target, absolute, args = self._resolve_run_target(cmd)
+    # ------------------------------------------------------------ 变量 / 控制流
+    def _cmd_set(self, cmd, path, state, ox, oy):
+        name = str(cmd.get("name", ""))
+        value = self._eval_expr(cmd.get("expression", ""), state, "变量表达式")
+        try:
+            self._current_scope(state).assign(name, value)
+        except expressions.ExpressionError as exc:
+            raise CommandExecutionError("变量赋值失败：%s" % exc)
+
+    def _cmd_while(self, cmd, path, state, ox, oy):
+        children = cmd.get("children", [])
+        if not isinstance(children, list):
+            raise CommandExecutionError("循环体不是列表")
+        configured = int(cmd.get("max_iterations", state.options.max_while_iterations))
+        limit = min(configured, state.options.max_while_iterations)
+        record = {"total": 0, "current": 0, "infinite": True, "kind": "while"}
+        state.loop_stack.append(record)
+        try:
+            while True:
+                if state.stop_event.is_set():
+                    return
+                condition = self._eval_expr(cmd.get("condition", ""), state, "while 条件")
+                if not bool(condition):
+                    break
+                if record["current"] >= limit:
+                    raise CommandExecutionError(
+                        "While 循环超过最大迭代次数（%d）" % limit)
+                record["current"] += 1
+                try:
+                    self._exec_block(children, tuple(path) + ("children",), state)
+                except ContinueLoop:
+                    continue
+                except BreakLoop:
+                    break
+                if state.stop_event.is_set():
+                    return
+        finally:
+            state.loop_stack.pop()
+
+    def _cmd_break(self, cmd, path, state, ox, oy):
+        if self._current_loop_depth(state) <= 0:
+            raise CommandExecutionError("break 只能在循环内使用")
+        raise BreakLoop()
+
+    def _cmd_continue(self, cmd, path, state, ox, oy):
+        if self._current_loop_depth(state) <= 0:
+            raise CommandExecutionError("continue 只能在循环内使用")
+        raise ContinueLoop()
+
+    def _cmd_if_expr(self, cmd, path, state, ox, oy):
+        value = self._eval_expr(cmd.get("condition", ""), state, "条件表达式")
+        exists = bool(value)
+        self._emit("condition", summary="表达式条件：%s" % ("成立" if exists else "不成立"),
+                   path=path, command_type="if_expr",
+                   detail={"result": exists, "expression": cmd.get("condition", "")})
+        branch = "then" if exists else "else"
+        if state.stop_event.is_set():
+            return
+        self._exec_block(cmd.get(branch, []), tuple(path) + (branch,), state)
+
+    def _cmd_return(self, cmd, path, state, ox, oy):
+        expression = str(cmd.get("value", "") or "").strip()
+        value = None
+        if expression:
+            value = self._eval_expr(expression, state, "返回值表达式")
+        raise ReturnSignal(value)
+
+    def _cmd_call(self, cmd, path, state, ox, oy):
+        script_id = str(cmd.get("script_id", "") or "").strip()
+        if not script_id:
+            raise CommandExecutionError("尚未选择要调用的子脚本")
+        script = self._scripts.get(script_id)
+        if script is None:
+            raise CommandExecutionError("找不到子脚本：%s" % script_id)
+        if len(state.call_stack) > state.options.max_call_depth:
+            raise CommandExecutionError(
+                "子脚本调用深度超过上限（%d）" % state.options.max_call_depth)
+        active_ids = [frame.get("script_id") for frame in state.call_stack]
+        if script_id in active_ids:
+            raise CommandExecutionError(
+                "检测到子脚本循环调用：%s" % script.get("name", script_id))
+        caller_scope = self._current_scope(state)
+        env = self._env_for(caller_scope, state)
+        args_raw = cmd.get("args", {})
+        if not isinstance(args_raw, dict):
+            raise CommandExecutionError("字段 args 必须是参数名到表达式的映射")
+        resolved_args = {}
+        for arg_name, expression in args_raw.items():
+            try:
+                resolved_args[arg_name] = expressions.evaluate(str(expression), env)
+            except expressions.ExpressionError as exc:
+                raise CommandExecutionError("参数「%s」表达式错误：%s" % (arg_name, exc))
+        new_depth = len(state.call_stack)
+        try:
+            child_scope = self._new_scope(
+                state, script_id, script.get("name", ""),
+                script.get("params", []), resolved_args, new_depth)
+        except expressions.ExpressionError as exc:
+            raise CommandExecutionError("子脚本参数错误：%s" % exc)
+        frame = {
+            "script_id": script_id,
+            "script_name": script.get("name", ""),
+            "call_path": list(path),
+            "loop_base": len(state.loop_stack),
+        }
+        state.call_stack.append(frame)
+        state.var_scopes.append(child_scope)
+        state.current_script_id = script_id
+        state.current_script_name = script.get("name", "")
+        self._emit("call", summary="调用子脚本「%s」" % script.get("name", script_id),
+                   path=path, command_type="call",
+                   detail={"script_id": script_id, "script_name": script.get("name", ""),
+                           "call_depth": new_depth})
+        result = None
+        try:
+            try:
+                self._exec_block(script.get("commands", []), (), state)
+            except ReturnSignal as sig:
+                result = sig.value
+                self._emit("call_return", summary="子脚本「%s」返回" % script.get("name", script_id),
+                           path=path, command_type="call",
+                           detail={"script_id": script_id,
+                                   "has_value": result is not None})
+        finally:
+            state.var_scopes.pop()
+            state.call_stack.pop()
+            parent_scope = self._current_scope(state)
+            state.current_script_id = parent_scope.script_id
+            state.current_script_name = parent_scope.script_name
+            state.current_path = tuple(path)
+            state.current_type = "call"
+        result_var = str(cmd.get("result_var", "") or "").strip()
+        if result_var:
+            try:
+                parent_scope.assign(result_var, result)
+            except expressions.ExpressionError as exc:
+                raise CommandExecutionError("返回值赋值失败：%s" % exc)
+
+    # ------------------------------------------------------------ 剪贴板
+    def _cmd_clipboard_set(self, cmd, path, state, ox, oy):
         if state.dry_run:
             return
+        text = str(cmd.get("text", ""))
+        try:
+            self.runtime.clipboard.set_text(text)
+        except Exception as exc:
+            raise CommandExecutionError("写入剪贴板失败：%s" % exc)
+
+    def _cmd_clipboard_get(self, cmd, path, state, ox, oy):
+        var = str(cmd.get("var", ""))
+        if state.dry_run:
+            value = ""
+        else:
+            try:
+                value = self.runtime.clipboard.get_text()
+            except Exception as exc:
+                raise CommandExecutionError("读取剪贴板失败：%s" % exc)
+            if value is None:
+                value = ""
+        try:
+            self._current_scope(state).assign(var, str(value))
+        except expressions.ExpressionError as exc:
+            raise CommandExecutionError("剪贴板变量赋值失败：%s" % exc)
+
+    # ------------------------------------------------------------ 启动程序
+    def _cmd_run(self, cmd, path, state, ox, oy):
+        target, absolute, args = self._resolve_run_target(cmd)
+        wait_requested = bool(cmd.get("wait", False))
+        output_var = str(cmd.get("output_var", "") or "").strip()
+        fail_nonzero = bool(cmd.get("fail_on_nonzero", False))
+        effective_wait = wait_requested or bool(output_var) or fail_nonzero
+        if state.dry_run:
+            if effective_wait and not self._is_waitable_target(target):
+                raise CommandExecutionError("仅可等待可执行程序（.exe/.com/.bat/.cmd）退出")
+            if output_var:
+                try:
+                    self._current_scope(state).assign(output_var, "")
+                except expressions.ExpressionError as exc:
+                    raise CommandExecutionError("输出变量赋值失败：%s" % exc)
+            return
+        if not effective_wait:
+            self._launch_detached(target, absolute, args)
+            return
+        if not self._is_waitable_target(target):
+            raise CommandExecutionError("仅可等待可执行程序（.exe/.com/.bat/.cmd）退出")
+        cwd = os.path.dirname(absolute) if absolute else None
+        timeout = max(0.01, float(cmd.get("timeout", 30.0) or 30.0))
+        output_limit = state.options.process_output_limit
+        try:
+            result = self.runtime.process.run(
+                target, args, cwd=cwd, wait=True, timeout=timeout,
+                stop_event=state.stop_event, output_limit=output_limit)
+        except OSError as exc:
+            try:
+                self._launch_detached(target, absolute, args)
+            except OSError:
+                raise CommandExecutionError("启动程序失败：%s" % exc)
+            return
+        if result.get("stopped"):
+            return
+        if result.get("timed_out"):
+            raise CommandExecutionError("等待程序退出超时（%.1f 秒），已终止进程" % timeout)
+        returncode = result.get("returncode")
+        stdout = str(result.get("stdout", "") or "")
+        if output_var:
+            try:
+                self._current_scope(state).assign(output_var, stdout)
+            except expressions.ExpressionError as exc:
+                raise CommandExecutionError("输出变量赋值失败：%s" % exc)
+        if result.get("truncated"):
+            self._emit("warning", level="warning",
+                       summary="程序输出超过上限（%d 字符），已截断" % output_limit,
+                       path=path, command_type="run",
+                       detail={"truncated": True, "limit": output_limit})
+        self._emit("process_exit", summary="程序已退出（退出码 %s）" % returncode,
+                   path=path, command_type="run",
+                   detail={"returncode": returncode,
+                           "truncated": bool(result.get("truncated"))})
+        if fail_nonzero and returncode not in (0, None):
+            raise CommandExecutionError("程序退出码非 0：%s" % returncode)
+
+    @staticmethod
+    def _is_waitable_target(target):
+        ext = os.path.splitext(str(target))[1].lower()
+        return ext in (".exe", ".com", ".bat", ".cmd")
+
+    def _launch_detached(self, target, absolute, args):
         ext = os.path.splitext(target)[1].lower()
         if ext == ".lnk" or ext not in (".exe", ".com", ".bat", ".cmd"):
             self._startfile(target)
@@ -625,7 +1048,12 @@ class ScriptRunner:
             if times == 0:
                 while not state.stop_event.is_set():
                     record["current"] += 1
-                    self._exec_block(children, tuple(path) + ("children",), state)
+                    try:
+                        self._exec_block(children, tuple(path) + ("children",), state)
+                    except ContinueLoop:
+                        continue
+                    except BreakLoop:
+                        break
                     if state.stop_event.is_set():
                         return
             else:
@@ -633,7 +1061,12 @@ class ScriptRunner:
                     if state.stop_event.is_set():
                         return
                     record["current"] = i
-                    self._exec_block(children, tuple(path) + ("children",), state)
+                    try:
+                        self._exec_block(children, tuple(path) + ("children",), state)
+                    except ContinueLoop:
+                        continue
+                    except BreakLoop:
+                        break
                     if state.stop_event.is_set():
                         return
         finally:

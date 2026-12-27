@@ -249,11 +249,11 @@ def _migrate_command_templates(commands_list, where, templates_dir, warnings,
                     changed = True
                 if status == "missing":
                     warnings.append("%s：模板缺失或无法迁入（%s）" % (node, old))
-        if cmd.get("type") == "loop":
+        if cmd.get("type") in ("loop", "while"):
             changed |= _migrate_command_templates(
                 cmd.get("children", []), node + ".children", templates_dir,
                 warnings, copy_external)
-        elif cmd.get("type") == "if":
+        elif cmd.get("type") in ("if", "if_expr"):
             changed |= _migrate_command_templates(
                 cmd.get("then", []), node + ".then", templates_dir,
                 warnings, copy_external)
@@ -261,6 +261,55 @@ def _migrate_command_templates(commands_list, where, templates_dir, warnings,
                 cmd.get("else", []), node + ".else", templates_dir,
                 warnings, copy_external)
     return changed
+
+
+def _normalize_params(raw_params, where):
+    """校验脚本参数声明，返回规范化列表。"""
+    from . import expressions
+    if raw_params is None:
+        return []
+    if not isinstance(raw_params, list):
+        raise ValidationError("%s 必须是数组" % where)
+    result = []
+    seen = set()
+    for index, item in enumerate(raw_params):
+        path = "%s[%d]" % (where, index)
+        _require_dict(item, path)
+        name = item.get("name")
+        try:
+            expressions.validate_variable_name(name)
+        except expressions.ExpressionError as exc:
+            raise ValidationError("%s.name %s" % (path, exc))
+        if name in seen:
+            raise ValidationError("%s.name 重复：%s" % (path, name))
+        seen.add(name)
+        type_name = item.get("type", "str")
+        if type_name not in expressions.PARAM_TYPES:
+            raise ValidationError("%s.type 只能是 str / int / float / bool" % path)
+        required = item.get("required", False)
+        if not isinstance(required, bool):
+            raise ValidationError("%s.required 必须是布尔值" % path)
+        sensitive = item.get("sensitive", False)
+        if not isinstance(sensitive, bool):
+            raise ValidationError("%s.sensitive 必须是布尔值" % path)
+        description = _require_str(item.get("description"), path + ".description", default="")
+        default = item.get("default")
+        if default is not None:
+            try:
+                default = expressions.coerce_param(default, type_name, name)
+            except expressions.ExpressionError as exc:
+                raise ValidationError("%s.default %s" % (path, exc))
+            # 写回按类型规范化后的值
+            default = default
+        result.append({
+            "name": name,
+            "type": type_name,
+            "default": default,
+            "required": required,
+            "sensitive": sensitive,
+            "description": description,
+        })
+    return result
 
 
 def normalize_macro_dict(item, where="macro", templates_dir=None, warnings=None,
@@ -309,6 +358,12 @@ def normalize_macro_dict(item, where="macro", templates_dir=None, warnings=None,
     anchor_valid = data.get("window_anchor_valid", True)
     if not isinstance(anchor_valid, bool):
         raise ValidationError("%s.window_anchor_valid 必须是布尔值" % where)
+    group = _require_str(data.get("group"), where + ".group", default="")
+    if "\n" in group or "\r" in group:
+        raise ValidationError("%s.group 不能包含换行" % where)
+    description = _require_str(data.get("description"), where + ".description",
+                               default="")
+    params = _normalize_params(data.get("params"), where + ".params")
 
     normalized = {
         "id": macro_id,
@@ -318,6 +373,9 @@ def normalize_macro_dict(item, where="macro", templates_dir=None, warnings=None,
         "events": events,
         "commands": commands_list,
         "kind": kind,
+        "group": group,
+        "description": description,
+        "params": params,
         "window_title": window_title,
         "window_x": window_x,
         "window_y": window_y,
@@ -415,6 +473,10 @@ def _validate_settings_data(raw):
         "retry_count": lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10,
         "retry_delay": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 60,
         "window_title": lambda v: isinstance(v, str),
+        "max_steps": lambda v: isinstance(v, int) and not isinstance(v, bool) and 100 <= v <= 10000000,
+        "max_while_iterations": lambda v: isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 10000000,
+        "max_call_depth": lambda v: isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 100,
+        "process_output_limit": lambda v: isinstance(v, int) and not isinstance(v, bool) and 1024 <= v <= 10000000,
     }
     for key, check in checks.items():
         if key in raw and not check(raw[key]):

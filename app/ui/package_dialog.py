@@ -16,23 +16,33 @@ STATUS_LABELS = {
 }
 
 
-def export_project(app, macros, owner="当前宏"):
-    """导出前展示条数、模板和缺失警告，再写出 .ldq 项目包。"""
+def export_project(app, macros, owner="当前宏", all_macros=None):
+    """导出前展示条数、依赖子脚本、模板和缺失警告，再写出 .ldq 项目包。"""
     if not macros:
         messagebox.showinfo("导出项目包", "没有可导出的宏或脚本。", parent=app.root)
         return False
     try:
-        prepared = package.prepare_export(macros)
+        prepared = package.prepare_export(macros, all_macros=all_macros)
     except Exception as exc:
         messagebox.showerror("导出预览", str(exc), parent=app.root)
         return False
     doc = prepared["document"]
     script_count = sum(1 for m in doc["macros"] if m.get("kind") == "script")
     record_count = len(doc["macros"]) - script_count
+    selected_ids = {m.get("id") for m in macros}
+    child_count = sum(1 for m in doc["macros"] if m.get("id") not in selected_ids)
     lines = [
-        "将导出 %d 个项目（脚本 %d，录制宏 %d）。" % (len(doc["macros"]), script_count, record_count),
+        "将导出 %d 个项目（脚本 %d，录制宏 %d）；自动带入被调用子脚本 %d 个。"
+        % (len(doc["macros"]), script_count, record_count, child_count),
         "包含模板：%d 张" % len(prepared["templates"]),
     ]
+    if prepared.get("missing_scripts"):
+        lines.append("")
+        lines.append("警告：缺少 %d 个被调用的子脚本（已记入清单，导入时会提示）："
+                     % len(prepared["missing_scripts"]))
+        for item in prepared["missing_scripts"][:8]:
+            lines.append("  - %s（引用自 %s）" % (
+                item.get("id", ""), item.get("referenced_by", "")))
     if prepared["templates"]:
         lines.append("  " + "、".join(t["name"] for t in prepared["templates"][:6])
                      + (" 等" if len(prepared["templates"]) > 6 else ""))
@@ -59,13 +69,15 @@ def export_project(app, macros, owner="当前宏"):
     if not path:
         return False
     try:
-        result = package.export_package(macros, path)
+        result = package.export_package(macros, path, all_macros=all_macros)
     except Exception as exc:
         messagebox.showerror("导出失败", str(exc), parent=app.root)
         return False
     tail = ""
     if result["missing"]:
         tail = "\n\n注意：有 %d 张模板缺失，未写入项目包。" % len(result["missing"])
+    if result.get("missing_scripts"):
+        tail += "\n注意：有 %d 个子脚本缺失。" % len(result["missing_scripts"])
     messagebox.showinfo(
         "导出成功",
         "已导出到：\n%s\n\n宏/脚本：%d，模板：%d%s"
@@ -165,6 +177,19 @@ class ImportPreviewDialog:
         lines.append("模板：新增 %d，复用 %d，冲突重命名 %d，冲突跳过 %d，缺失 %d"
                      % (counts["new"], counts["reuse"], counts["conflict_rename"],
                         counts["skipped"], counts["missing"]))
+        if self.plan.scripts:
+            lines.append("脚本与依赖：%d 个条目，%d 条调用依赖"
+                         % (len(self.plan.scripts), len(self.plan.dependencies)))
+        if self.plan.dependencies:
+            for dep in self.plan.dependencies[:12]:
+                lines.append("  %s → %s" % (
+                    dep.get("from_name", dep.get("from", "")),
+                    dep.get("to_name", dep.get("to", ""))))
+        if self.plan.missing_scripts:
+            lines.append("缺失子脚本 %d 个：" % len(self.plan.missing_scripts))
+            for item in self.plan.missing_scripts[:12]:
+                lines.append("  - %s（引用自 %s）" % (
+                    item.get("id", ""), item.get("referenced_by", "")))
         if self.plan.warnings:
             lines.append("")
             lines.append("提示：")

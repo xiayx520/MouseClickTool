@@ -355,7 +355,8 @@ class MacroPlayer:
         return self.state.run_id if self.state else ""
 
     # ------------------------------------------------------------ 控制
-    def play(self, macro, loop=1, binding=None, options=None):
+    def play(self, macro, loop=1, binding=None, options=None, scripts=None,
+             args=None):
         if self.running:
             return
         options = options or RunOptions()
@@ -369,13 +370,18 @@ class MacroPlayer:
         self.current_name = getattr(macro, "name", "")
         commands = copy.deepcopy(getattr(macro, "commands", None) or [])
         events = copy.deepcopy(getattr(macro, "events", None) or [])
+        pool = list(scripts or [])
+        macro_id = getattr(macro, "id", "")
+        if not any(getattr(item, "id", None) == macro_id for item in pool):
+            pool.append(macro)
+        self.runner.set_scripts(pool)
         total_commands = 0
         if commands:
             from .commands import count_commands
             total_commands = count_commands(commands)
         state = RunState(
             run_id=uuid.uuid4().hex[:12],
-            macro_id=getattr(macro, "id", ""),
+            macro_id=macro_id,
             macro_name=self.current_name,
             options=options,
             binding=binding,
@@ -383,6 +389,8 @@ class MacroPlayer:
             pause_event=self._pause,
             speed=self.speed,
             total_commands=total_commands,
+            macro_params=copy.deepcopy(getattr(macro, "params", None) or []),
+            root_args=dict(args or {}),
         )
         if options.step_mode or options.start_paused:
             self._pause.set()
@@ -445,11 +453,13 @@ class MacroPlayer:
         else:
             self.pause()
 
-    def toggle(self, macro, loop=1, binding=None, options=None):
+    def toggle(self, macro, loop=1, binding=None, options=None, scripts=None,
+               args=None):
         if self.running:
             self.stop()
         else:
-            self.play(macro, loop, binding=binding, options=options)
+            self.play(macro, loop, binding=binding, options=options,
+                      scripts=scripts, args=args)
 
     # ------------------------------------------------------------ 线程主体
     def _run(self, macro, commands, events, state, options):
@@ -481,7 +491,7 @@ class MacroPlayer:
                     exit_reason = self.runner.run_commands(commands, state, cycle=cycles)
                 else:
                     exit_reason = self.runner.run_events(events, state, cycle=cycles)
-                if state.status == "failed" or self._stop.is_set():
+                if state.status == "failed" or self._stop.is_set() or state.returned:
                     break
                 if self.loop and cycles >= self.loop:
                     break
@@ -494,6 +504,9 @@ class MacroPlayer:
             else:
                 status = "finished"
                 exit_reason = ""
+            if state:
+                state.status = status
+                state.exit_reason = exit_reason
             self.runner._emit(
                 "run_end", level="error" if status == "failed" else "info",
                 summary="运行结束", status=status,

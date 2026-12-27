@@ -34,6 +34,7 @@ class MacroPage(tk.Frame):
         self.app = app
         self.selected_id = None
         self._last_key = None
+        self._group_filter = "全部分组"
 
         # 顶部工具栏
         toolbar = tk.Frame(self, bg=WHITE)
@@ -62,6 +63,19 @@ class MacroPage(tk.Frame):
                    command=self.app.open_log_dialog).pack(side="left")
         ToolButton(subbar, "export", "导出全部",
                    command=self._export_all).pack(side="left", padx=theme.px(4))
+        tk.Label(subbar, text="分组：", bg=WHITE, fg=theme.COLORS["text_muted"],
+                 font=theme.font(9)).pack(side="left", padx=(theme.px(10), 0))
+        self.group_box = make_combobox(subbar, ["全部分组"], width=12, font_size=9)
+        self.group_box.set("全部分组")
+        self.group_box.pack(side="left")
+        self.group_box.bind("<<ComboboxSelected>>", lambda e: self._on_filter_change())
+        tk.Label(subbar, text="搜索：", bg=WHITE, fg=theme.COLORS["text_muted"],
+                 font=theme.font(9)).pack(side="left", padx=(theme.px(8), 0))
+        self.search_var = tk.StringVar()
+        search_entry = tk.Entry(subbar, textvariable=self.search_var, width=16,
+                                font=theme.font(9), relief="solid", bd=1)
+        search_entry.pack(side="left")
+        search_entry.bind("<KeyRelease>", lambda e: self._on_filter_change())
         self.bind_label = tk.Label(subbar, text="", bg=WHITE,
                                    fg=theme.COLORS["text_muted"], font=theme.font(9))
         self.bind_label.pack(side="right", padx=(theme.px(2), 0))
@@ -90,10 +104,36 @@ class MacroPage(tk.Frame):
         self.reload()
 
     # ------------------------------------------------------------ 列表
+    def _visible_macros(self):
+        macros = self.app.store.macros
+        groups = sorted({m.group for m in macros if m.group})
+        values = ["全部分组"] + groups
+        if hasattr(self, "group_box"):
+            self.group_box["values"] = values
+            if self._group_filter not in values:
+                self._group_filter = "全部分组"
+            self.group_box.set(self._group_filter)
+        group = self._group_filter
+        keyword = self.search_var.get().strip().lower() if hasattr(self, "search_var") else ""
+        result = macros
+        if group and group != "全部分组":
+            result = [m for m in result if (m.group or "") == group]
+        if keyword:
+            result = [m for m in result
+                      if keyword in (m.name or "").lower()
+                      or keyword in (m.description or "").lower()
+                      or keyword in (m.group or "").lower()]
+        return result
+
+    def _on_filter_change(self):
+        self._group_filter = self.group_box.get() or "全部分组"
+        self.selected_id = None
+        self.reload()
+
     def reload(self):
         for child in self.list_inner.winfo_children():
             child.destroy()
-        macros = self.app.store.macros
+        macros = self._visible_macros()
         if macros and self.selected_id not in [m.id for m in macros]:
             self.selected_id = macros[0].id
         if not macros:
@@ -147,11 +187,13 @@ class MacroPage(tk.Frame):
         name = tk.Label(info, text=macro.name, bg=bg, fg=theme.COLORS["text"],
                         font=theme.font(11, True), anchor="w")
         name.pack(anchor="w")
+        group_text = " · 分组：%s" % macro.group if macro.group else ""
+        desc_text = (" · %s" % macro.description) if macro.description else ""
         meta = tk.Label(
             info,
-            text="[%s] 时长 %s · %d 个动作 · 点击 %d 次 · 创建于 %s" % (
+            text="[%s] 时长 %s · %d 个动作 · 点击 %d 次 · 创建于 %s%s%s" % (
                 macro.kind_label(), macro.duration_text(), macro.event_count,
-                macro.click_count, macro.created_text()),
+                macro.click_count, macro.created_text(), group_text, desc_text),
             bg=bg, fg=theme.COLORS["text_muted"], font=theme.font(9), anchor="w")
         meta.pack(anchor="w")
 
@@ -179,7 +221,8 @@ class MacroPage(tk.Frame):
         self.selected_id = macro.id
         self.app.stop_other_engines(except_="play")
         loop = LOOP_MAP.get(self.loop_box.get(), 1)
-        self.app.player.play(macro, loop, binding=binding)
+        self.app.player.play(macro, loop, binding=binding,
+                             scripts=self.app.store.macros)
         self.reload()
 
     def _rename(self, macro):
@@ -248,7 +291,8 @@ class MacroPage(tk.Frame):
         if not macro:
             messagebox.showinfo("导出宏", "请先选择一条宏。", parent=self.app.root)
             return
-        export_project(self.app, [macro], owner=macro.name)
+        export_project(self.app, [macro], owner=macro.name,
+                       all_macros=self.app.store.macros)
 
     def _export_all(self):
         from .package_dialog import export_project
@@ -257,7 +301,8 @@ class MacroPage(tk.Frame):
             messagebox.showinfo("导出全部", "当前没有可导出的宏或脚本。",
                                 parent=self.app.root)
             return
-        export_project(self.app, macros, owner="全部宏与脚本")
+        export_project(self.app, macros, owner="全部宏与脚本",
+                       all_macros=self.app.store.macros)
 
     def _timer(self):
         macro = self._selected_macro()

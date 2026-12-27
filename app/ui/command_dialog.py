@@ -1,5 +1,6 @@
 """命令（积木）参数编辑对话框。"""
 
+import json
 import queue
 import time
 import tkinter as tk
@@ -142,7 +143,7 @@ class CommandDialog:
                            pady=theme.px(6))
             self._getters[key] = (lambda v=var, k=kind: self._to_number(v.get(), k))
 
-        elif kind in ("text", "file"):
+        elif kind == "text" or kind == "file":
             var = tk.StringVar(value=str(value))
             entry = tk.Entry(parent, textvariable=var, width=22, font=theme.font(10),
                              relief="solid", bd=1)
@@ -151,6 +152,45 @@ class CommandDialog:
                 self._small_button(parent, "浏览…", lambda v=var: self._browse_file(v)).grid(
                     row=row, column=2, padx=(theme.px(6), 0))
             self._getters[key] = (lambda v=var: v.get().strip())
+
+        elif kind == "bool":
+            var = tk.BooleanVar(value=bool(value))
+            self._field_vars[key] = var
+            tk.Checkbutton(parent, variable=var, bg="#FFFFFF",
+                           activebackground="#FFFFFF").grid(
+                row=row, column=1, sticky="w", pady=theme.px(6))
+            self._getters[key] = (lambda v=var: bool(v.get()))
+
+        elif kind == "script":
+            entries = []
+            try:
+                for macro in self.app.store.macros:
+                    if getattr(macro, "is_script", False) or macro.id == str(value):
+                        entries.append((macro.name, macro.id))
+            except Exception:
+                entries = []
+            labels = ["%s（%s）" % (name, mid) for name, mid in entries]
+            current = 0
+            for i, (name, mid) in enumerate(entries):
+                if mid == str(value):
+                    current = i
+            box = ttk.Combobox(parent, values=labels, state="readonly", width=26,
+                               font=theme.font(10))
+            if labels:
+                box.current(current)
+            box.grid(row=row, column=1, columnspan=2, sticky="we", pady=theme.px(6))
+            self._getters[key] = (
+                lambda b=box, items=entries, raw=str(value):
+                items[b.current()][1] if items and b.current() >= 0 else raw)
+
+        elif kind == "mapping":
+            initial = value if isinstance(value, dict) else {}
+            var = tk.StringVar(value=json.dumps(initial, ensure_ascii=False))
+            self._field_vars[key] = var
+            tk.Entry(parent, textvariable=var, width=28, font=theme.font(10),
+                     relief="solid", bd=1).grid(
+                row=row, column=1, columnspan=2, sticky="we", pady=theme.px(6))
+            self._getters[key] = (lambda v=var: self._parse_mapping(v.get()))
 
         elif kind == "hotkey":
             var = tk.StringVar(value=str(value))
@@ -359,10 +399,31 @@ class CommandDialog:
     # ------------------------------------------------------ 交互
     def _to_number(self, text, kind):
         text = (text or "").strip()
+        if "${" in text:
+            return text
         try:
             return int(float(text)) if kind == "int" else float(text)
         except ValueError:
             return 0 if kind == "int" else 0.0
+
+    def _parse_mapping(self, text):
+        raw = (text or "").strip()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError("参数必须是 JSON 对象，例如 {\"count\": \"n + 1\"}")
+        if not isinstance(data, dict):
+            raise ValueError("参数必须是 JSON 对象，例如 {\"count\": \"n + 1\"}")
+        result = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("参数名必须是非空字符串")
+            if not isinstance(value, str):
+                raise ValueError("参数「%s」的值必须是表达式字符串（用引号包裹）" % key)
+            result[key.strip()] = value
+        return result
 
     def _browse_file(self, var):
         path = filedialog.askopenfilename(
@@ -592,8 +653,12 @@ class CommandDialog:
     def _ok(self):
         self._stop_capture(restore=True)
         cmd = dict(self.cmd)
-        for key, getter in self._getters.items():
-            cmd[key] = getter()
+        try:
+            for key, getter in self._getters.items():
+                cmd[key] = getter()
+        except ValueError as exc:
+            messagebox.showwarning("参数格式", str(exc), parent=self.top)
+            return
         container = None
         if self.allow_container and self.containers:
             container = self.containers[self._container_box.current()][1]
