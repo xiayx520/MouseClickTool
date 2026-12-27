@@ -90,9 +90,6 @@ class ScriptPage(tk.Frame):
         RoundedButton(bar1, "运行日志", command=self._open_logs, width=74,
                       height=30, radius=7, bg="#8FA79C").pack(side="right",
                                                               padx=theme.px(4))
-        RoundedButton(bar1, "模板管理", command=self._open_templates, width=80,
-                      height=30, radius=7, bg="#8FA79C").pack(side="right",
-                                                              padx=theme.px(4))
 
         # ---------------- 第一行附加：分组筛选、搜索、参数
         bar1b = tk.Frame(self, bg=WHITE)
@@ -116,6 +113,10 @@ class ScriptPage(tk.Frame):
         RoundedButton(bar1b, "管理分组", command=self._manage_groups,
                       width=80, height=26, radius=6, bg="#8FA79C").pack(
             side="left", padx=(theme.px(6), 0))
+        # 模板管理放到第二行右侧，避免顶行脚本选择与管理按钮在 760 宽窗口下被挤压遮挡
+        RoundedButton(bar1b, "模板管理", command=self._open_templates,
+                      width=80, height=26, radius=6, bg="#8FA79C").pack(
+            side="right")
 
         # ---------------- 第二行：命令操作
         bar2 = tk.Frame(self, bg=WHITE)
