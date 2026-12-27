@@ -9,8 +9,7 @@ import tkinter as tk
 import winreg
 from tkinter import filedialog, messagebox
 
-APP_NAME = "连点器"
-APP_VERSION = "1.0.0"
+from app.version import APP_NAME, APP_VERSION
 DEFAULT_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
                            "Programs", APP_NAME)
 SOURCE_EXE = os.path.join(

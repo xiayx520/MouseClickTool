@@ -1,0 +1,17 @@
+[run]
+source = app
+omit =
+    app/ui/*
+    app/hotkeys.py
+    app/tray.py
+    app/theme.py
+    app/widgets.py
+    app/input_keys.py
+
+[report]
+fail_under = 70
+show_missing = True
+skip_covered = True
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:

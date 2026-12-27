@@ -18,6 +18,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from app.version import APP_VERSION  # noqa: E402
+
 ASSETS = ROOT / "assets"
 ICON = ASSETS / "app.ico"
 EXE_NAME = "连点器"
@@ -39,7 +43,8 @@ HIDDEN_IMPORTS = [
     "numpy",
     "numpy.fft",
     "numpy.core._multiarray_umath",
-    "app.vision",
+    "app.vision", "app.runtime", "app.storage", "app.package",
+    "app.runner", "app.diagnostics", "app.command_registry",
 ]
 
 # .spec 里用于剔除巨型/无用文件的过滤规则
@@ -178,7 +183,7 @@ def build():
     subprocess.check_call(cmd, cwd=str(ROOT))
     exe = ROOT / "dist" / (EXE_NAME + ".exe")
     size_mb = exe.stat().st_size / 1024 / 1024
-    print("打包完成 -> %s  (%.1f MB)" % (exe, size_mb))
+    print("打包完成 v%s -> %s  (%.1f MB)" % (APP_VERSION, exe, size_mb))
 
 
 if __name__ == "__main__":

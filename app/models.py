@@ -4,21 +4,14 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 
-from . import config
+from . import storage
 
 
 @dataclass
 class Macro:
     """一条鼠标宏或自动化脚本。
 
-    kind == "record" 时使用 events（录制产物）:
-        {"type": "move",  "t": ms, "x": int, "y": int}
-        {"type": "click", "t": ms, "x": int, "y": int,
-         "button": "left|right|middle", "pressed": bool}
-        {"type": "scroll","t": ms, "x": int, "y": int, "dx": int, "dy": int}
-        {"type": "key",   "t": ms, "pressed": bool, "key_type": ..., ...}
-    t 为相对录制起点的毫秒偏移。
-
+    kind == "record" 时使用 events（录制产物）；
     kind == "script" 时使用 commands（积木命令树），见 commands.py。
     """
 
@@ -32,6 +25,8 @@ class Macro:
     window_title: str = ""
     window_x: int = 0
     window_y: int = 0
+    # 从项目包导入后为 False，首次运行以当前窗口位置重新锚定坐标基准
+    window_anchor_valid: bool = True
 
     def to_dict(self):
         return asdict(self)
@@ -39,20 +34,21 @@ class Macro:
     @staticmethod
     def from_dict(data):
         kind = data.get("kind", "record")
-        commands = list(data.get("commands", []))
+        commands = list(data.get("commands", []) or [])
         if commands:
             kind = "script"
         return Macro(
-            id=data.get("id", uuid.uuid4().hex),
-            name=data.get("name", "未命名"),
-            created=data.get("created", ""),
-            duration=int(data.get("duration", 0)),
-            events=list(data.get("events", [])),
+            id=str(data.get("id") or uuid.uuid4().hex[:12]),
+            name=str(data.get("name", "未命名")),
+            created=str(data.get("created", "")),
+            duration=int(data.get("duration", 0) or 0),
+            events=list(data.get("events", []) or []),
             commands=commands,
-            kind=kind,
-            window_title=str(data.get("window_title", "")),
-            window_x=int(data.get("window_x", 0)),
-            window_y=int(data.get("window_y", 0)),
+            kind=kind if kind in ("record", "script") else "record",
+            window_title=str(data.get("window_title", "") or ""),
+            window_x=int(data.get("window_x", 0) or 0),
+            window_y=int(data.get("window_y", 0) or 0),
+            window_anchor_valid=bool(data.get("window_anchor_valid", True)),
         )
 
     @property
@@ -71,7 +67,8 @@ class Macro:
         if self.is_script:
             return sum(1 for _p, c, _d in _walk_commands(self.commands)
                        if c.get("type") in ("click", "image"))
-        return sum(1 for e in self.events if e.get("type") == "click" and e.get("pressed"))
+        return sum(1 for e in self.events
+                   if e.get("type") == "click" and e.get("pressed"))
 
     def kind_label(self):
         return "脚本" if self.is_script else "录制"
@@ -84,7 +81,8 @@ class Macro:
 
     def created_text(self):
         try:
-            return time.strftime("%Y-%m-%d %H:%M", time.strptime(self.created, "%Y-%m-%d %H:%M:%S"))
+            return time.strftime("%Y-%m-%d %H:%M",
+                                 time.strptime(self.created, "%Y-%m-%d %H:%M:%S"))
         except Exception:
             return self.created or "-"
 
@@ -97,17 +95,22 @@ def _walk_commands(commands):
 class MacroStore:
     """宏的增删改查与持久化。"""
 
-    def __init__(self):
+    def __init__(self, auto_load=True):
         self.macros = []
-        self.load()
+        self.migration_warnings = []
+        if auto_load:
+            self.load()
 
     # ------------------------------------------------------------ 持久化
     def load(self):
-        data = config.load_json(config.MACROS_FILE, {"macros": []})
-        self.macros = [Macro.from_dict(m) for m in data.get("macros", [])]
+        doc, warnings = storage.load_macros_file()
+        self.macros = [Macro.from_dict(m) for m in doc.get("macros", [])]
+        self.migration_warnings = list(warnings or [])
 
-    def save(self):
-        config.save_json(config.MACROS_FILE, {"macros": [m.to_dict() for m in self.macros]})
+    def save(self, force_backup=False, reason="save"):
+        storage.save_macros_document(
+            {"macros": [m.to_dict() for m in self.macros]},
+            force_backup=force_backup, reason=reason)
 
     # ------------------------------------------------------------ 操作
     def add(self, name, events, duration, window_title="", window_x=0, window_y=0):
@@ -120,12 +123,14 @@ class MacroStore:
             window_title=window_title,
             window_x=int(window_x),
             window_y=int(window_y),
+            window_anchor_valid=True,
         )
         self.macros.insert(0, macro)
         self.save()
         return macro
 
-    def add_script(self, name, commands=None, window_title="", window_x=0, window_y=0):
+    def add_script(self, name, commands=None, window_title="", window_x=0,
+                   window_y=0, window_anchor_valid=True):
         """新建一条脚本宏（积木命令）。"""
         macro = Macro(
             id=uuid.uuid4().hex[:12],
@@ -138,10 +143,31 @@ class MacroStore:
             window_title=window_title,
             window_x=int(window_x),
             window_y=int(window_y),
+            window_anchor_valid=bool(window_anchor_valid),
         )
         self.macros.insert(0, macro)
         self.save()
         return macro
+
+    def add_imported(self, macros, force_backup=True):
+        """批量加入已校验的导入宏（会为每条重新分配本地 id）。"""
+        existing_names = {m.name for m in self.macros}
+        added = []
+        for macro in macros:
+            data = macro.to_dict() if hasattr(macro, "to_dict") else dict(macro)
+            data["id"] = uuid.uuid4().hex[:12]
+            data["name"] = _unique_name(existing_names, data.get("name") or "导入脚本")
+            existing_names.add(data["name"])
+            added.append(Macro.from_dict(data))
+        if not added:
+            return []
+        self.macros[0:0] = added
+        try:
+            self.save(force_backup=force_backup, reason="import")
+        except Exception:
+            self.macros = [m for m in self.macros if m not in added]
+            raise
+        return added
 
     def update_script(self, macro_id, commands):
         macro = self.get(macro_id)
@@ -169,22 +195,28 @@ class MacroStore:
         return macro
 
     def import_file(self, path):
-        """从 JSON 文件导入宏，返回导入的 Macro 列表。"""
-        data = config.load_json(path, None)
-        if not data:
+        """兼容旧调用：按导入计划导入旧 JSON / 新项目包，返回导入的 Macro 列表。"""
+        from . import package
+        try:
+            plan = package.inspect_import(path)
+            if plan.fatal:
+                return []
+            result = package.apply_import(self, plan)
+            return result["imported"]
+        except Exception:
             return []
-        raw = data.get("macros") if isinstance(data, dict) else data
-        if not isinstance(raw, list):
-            return []
-        imported = []
-        for item in raw:
-            macro = Macro.from_dict(item)
-            macro.id = uuid.uuid4().hex[:12]
-            self.macros.insert(0, macro)
-            imported.append(macro)
-        if imported:
-            self.save()
-        return imported
 
     def export_file(self, macro, path):
-        config.save_json(path, {"macros": [macro.to_dict()]})
+        """兼容旧调用：导出单个项目包（推荐统一走 package.export_package）。"""
+        from . import package
+        return package.export_package([macro], path)
+
+
+def _unique_name(existing, name):
+    name = str(name or "导入脚本").strip() or "导入脚本"
+    if name not in existing:
+        return name
+    index = 2
+    while "%s (%d)" % (name, index) in existing:
+        index += 1
+    return "%s (%d)" % (name, index)

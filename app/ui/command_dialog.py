@@ -1,8 +1,6 @@
 """命令（积木）参数编辑对话框。"""
 
-import os
 import queue
-import shutil
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -10,7 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image
 from pynput import keyboard
 
-from .. import commands, config, theme, vision
+from .. import commands, config, template_store, theme, vision
 from ..engine import SPECIAL_KEYS
 from .region_picker import PointPicker, RectPicker, RegionPicker
 
@@ -380,7 +378,11 @@ class CommandDialog:
             filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp"), ("所有文件", "*.*")],
             parent=self.top)
         if path:
-            var.set(self._import_template(path))
+            try:
+                var.set(self._import_template(path))
+            except Exception as exc:
+                messagebox.showerror("选择模板", "无法复制模板图片：%s" % exc,
+                                     parent=self.top)
 
     def _pick_point(self):
         """隐藏对话框，让用户单击屏幕拾取 X/Y 坐标。"""
@@ -418,11 +420,12 @@ class CommandDialog:
         var.set("%d,%d,%d,%d" % (left, top, right, bottom))
         self._restore()
         image_var = self._field_vars.get("image")
-        path = image_var.get().strip() if image_var is not None else ""
-        if not path:
+        ref = image_var.get().strip() if image_var is not None else ""
+        if not ref:
             return
         try:
-            with Image.open(path) as image:
+            image_path = template_store.resolve_template_ref(ref)
+            with Image.open(image_path) as image:
                 template_w, template_h = image.size
         except Exception:
             return
@@ -459,9 +462,14 @@ class CommandDialog:
 
     def _test_match(self, var):
         """立即在屏幕上测试模板匹配，显示相似度与命中位置。"""
-        path = var.get().strip()
-        if not path:
+        ref = var.get().strip()
+        if not ref:
             messagebox.showinfo("测试匹配", "请先选择模板截图。", parent=self.top)
+            return
+        try:
+            template_path = template_store.resolve_template_ref(ref)
+        except Exception as exc:
+            messagebox.showerror("测试匹配", "模板引用无效：%s" % exc, parent=self.top)
             return
         region_text, region = self._read_region()
         if region_text and region is None:
@@ -477,7 +485,7 @@ class CommandDialog:
         time.sleep(0.15)
         try:
             screen = vision.grab_screen()
-            template = vision.load_template(path)
+            template = vision.load_template(str(template_path))
         except Exception as exc:
             self._restore()
             messagebox.showerror("测试匹配", "无法截屏或读取模板：%s" % exc,
@@ -557,7 +565,13 @@ class CommandDialog:
             pass
 
     def _after_capture(self, var, path):
-        var.set(path)
+        try:
+            ref = template_store.path_to_ref(path)
+        except Exception as exc:
+            self._restore()
+            messagebox.showerror("截屏", "无法转换为模板引用：%s" % exc, parent=self.top)
+            return
+        var.set(ref)
         self._restore()
 
     def _after_capture_error(self, msg):
@@ -565,16 +579,8 @@ class CommandDialog:
         messagebox.showerror("截屏", "截图失败：%s" % msg, parent=self.top)
 
     def _import_template(self, src):
-        """把模板图片复制到数据目录，返回新路径。"""
-        try:
-            config.TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
-            name = os.path.basename(src)
-            dst = config.TEMPLATES_DIR / name
-            if os.path.abspath(src) != os.path.abspath(str(dst)):
-                shutil.copy2(src, str(dst))
-            return str(dst)
-        except Exception:
-            return src
+        """把模板图片复制到数据目录，返回便携引用 templates/<文件名>。"""
+        return template_store.import_template_file(src)
 
     def _center(self):
         self.top.update_idletasks()

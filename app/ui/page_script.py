@@ -1,19 +1,24 @@
 """脚本定制页面：以“积木”方式编辑自动化命令流程。"""
 
 import tkinter as tk
-from tkinter import messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .. import commands, config, theme
+from ..runner import RunOptions
 from ..widgets import ActionBar, RoundedButton
 from .command_dialog import CommandDialog
 from .common import PAD_X, center_over, make_combobox, make_scroll_area
 
 WHITE = theme.COLORS["bg"]
 SELECTED_BG = "#EAF7F0"
+CURRENT_BG = "#FFF2CC"
 PAGE_SIZE = 100          # 每页渲染的命令数，避免超长脚本卡住界面
 
 LOOP_OPTIONS = ["播放 1 次", "播放 3 次", "播放 5 次", "无限循环"]
 LOOP_MAP = {"播放 1 次": 1, "播放 3 次": 3, "播放 5 次": 5, "无限循环": 0}
+FAILURE_OPTIONS = ["失败时停止", "失败时继续", "失败时重试"]
+FAILURE_MAP = {"失败时停止": "stop", "失败时继续": "continue", "失败时重试": "retry"}
+FAILURE_LABEL = {v: k for k, v in FAILURE_MAP.items()}
 
 TYPE_COLORS = {
     "move": "#8FA79C", "click": "#3DAE79", "text": "#4A90D9", "key": "#7B61C0",
@@ -32,7 +37,10 @@ HELP_TEXT = (
     "5. 「图像识别点击 / 条件判断」可框选搜索区域，并点「测试」立即查看\n"
     "   相似度和命中位置。\n"
     "6. 「模板管理」可查看模板缩略图、预览或删除单张，并显示被哪些脚本引用。\n"
-    "7. 按 F8 或点「播放」即可运行脚本，运行中再按 F8 停止。"
+    "7. 按 F8 或点「▶ 播放」即可运行脚本；「调试」暂停在第一条命令前，\n"
+    "   「单步」逐条执行，「断点」在选中命令前暂停，「干跑」只读验证不注入键鼠。\n"
+    "8. 「运行日志」可查看每次运行的命令事件并导出文本 / JSONL。\n"
+    "9. 「导入 / 导出」使用 .ldq 项目包，内嵌模板图片，可跨电脑直接运行。"
 )
 
 
@@ -49,6 +57,7 @@ class ScriptPage(tk.Frame):
         self._pages = 1
         self._page_macro_id = None
         self._rows = {}
+        self._last_runtime_key = None
 
         # ---------------- 第一行：脚本选择与管理
         bar1 = tk.Frame(self, bg=WHITE)
@@ -66,7 +75,13 @@ class ScriptPage(tk.Frame):
                       radius=7, bg="#8FA79C").pack(side="right", padx=theme.px(4))
         RoundedButton(bar1, "新建", command=self._new_script, width=56, height=30,
                       radius=7).pack(side="right", padx=theme.px(4))
-        RoundedButton(bar1, "清理截图", command=self._clear_templates, width=80,
+        RoundedButton(bar1, "导出", command=self._export_project, width=52,
+                      height=30, radius=7, bg="#8FA79C").pack(side="right",
+                                                              padx=theme.px(4))
+        RoundedButton(bar1, "导入", command=self._import_project, width=52,
+                      height=30, radius=7, bg="#8FA79C").pack(side="right",
+                                                              padx=theme.px(4))
+        RoundedButton(bar1, "运行日志", command=self._open_logs, width=74,
                       height=30, radius=7, bg="#8FA79C").pack(side="right",
                                                               padx=theme.px(4))
         RoundedButton(bar1, "模板管理", command=self._open_templates, width=80,
@@ -97,6 +112,51 @@ class ScriptPage(tk.Frame):
                  font=theme.font(10)).pack(side="right", padx=(0, theme.px(6)))
         RoundedButton(bar2, "▶ 播放", command=self._play, width=80, height=30, radius=7,
                       bg=theme.COLORS["accent"]).pack(side="right", padx=theme.px(10))
+
+        # ---------------- 第三行：调试与失败策略
+        debug_bar = tk.Frame(self, bg=WHITE)
+        debug_bar.pack(fill="x", padx=theme.px(PAD_X), pady=(theme.px(6), 0))
+        RoundedButton(debug_bar, "调试", command=self._start_debug, width=52,
+                      height=28, radius=7, bg="#7B61C0").pack(side="left")
+        RoundedButton(debug_bar, "单步", command=self._step, width=52,
+                      height=28, radius=7, bg="#7B61C0").pack(
+            side="left", padx=(theme.px(4), 0))
+        RoundedButton(debug_bar, "干跑", command=self._start_dry_run, width=52,
+                      height=28, radius=7, bg="#C060A0").pack(
+            side="left", padx=(theme.px(4), 0))
+        RoundedButton(debug_bar, "断点", command=self._toggle_breakpoint, width=52,
+                      height=28, radius=7, bg="#8FA79C").pack(
+            side="left", padx=(theme.px(4), 0))
+
+        self.progress_label = tk.Label(
+            debug_bar, text="就绪", bg=WHITE, fg=theme.COLORS["text_muted"],
+            font=theme.font(9), anchor="w")
+        self.progress_label.pack(side="left", fill="x", expand=True,
+                                 padx=(theme.px(8), theme.px(4)))
+
+        policy_box_frame = tk.Frame(debug_bar, bg=WHITE)
+        policy_box_frame.pack(side="right")
+        self.failure_box = ttk.Combobox(
+            policy_box_frame, values=FAILURE_OPTIONS, state="readonly",
+            width=9, font=theme.font(9))
+        saved_policy = self.app.settings.get("failure_policy", "stop")
+        policy_label = FAILURE_LABEL.get(saved_policy, FAILURE_OPTIONS[0])
+        self.failure_box.set(policy_label)
+        self.failure_box.pack(side="left")
+        self.retry_delay_var = tk.StringVar(
+            value=str(self.app.settings.get("retry_delay", 0.5)))
+        self.retry_count_var = tk.StringVar(
+            value=str(self.app.settings.get("retry_count", 2)))
+        tk.Entry(policy_box_frame, textvariable=self.retry_delay_var, width=3,
+                 font=theme.font(9), relief="solid", bd=1).pack(
+            side="left", padx=(theme.px(2), 0))
+        tk.Label(policy_box_frame, text="s×", bg=WHITE,
+                 fg=theme.COLORS["text_muted"], font=theme.font(8)).pack(side="left")
+        tk.Spinbox(policy_box_frame, from_=0, to=10, width=2, textvariable=self.retry_count_var,
+                   font=theme.font(9), relief="solid", bd=1).pack(
+            side="left", padx=(theme.px(2), 0))
+        tk.Label(policy_box_frame, text="重试", bg=WHITE,
+                 fg=theme.COLORS["text_muted"], font=theme.font(8)).pack(side="left")
 
         # ---------------- 命令列表
         self.list_area, self.list_inner = make_scroll_area(self)
@@ -222,13 +282,46 @@ class ScriptPage(tk.Frame):
                 return index
         return 0
 
+    def _running_state(self):
+        player = self.app.player
+        if not player.running or player.state is None:
+            return None
+        if player.state.macro_id != self.selected_id:
+            return None
+        return player.state
+
+    def _current_run_path(self):
+        state = self._running_state()
+        if state is None or not state.current_path:
+            return None
+        return tuple(state.current_path)
+
+    def _is_current(self, path):
+        return self._current_run_path() == tuple(path)
+
+    def _row_bg(self, path, selected):
+        if self._is_current(path):
+            return CURRENT_BG
+        return SELECTED_BG if selected else theme.COLORS["surface"]
+
     def _make_row(self, path, cmd, depth):
         selected = path == self.selected_path
-        bg = SELECTED_BG if selected else theme.COLORS["surface"]
+        current = self._is_current(path)
+        bg = self._row_bg(path, selected)
+        breakpoints = self.app.breakpoints_for(self.selected_id) if self.selected_id else set()
         row = tk.Frame(self.list_inner, bg=bg)
         row.pack(fill="x", pady=theme.px(3), padx=(theme.px(18 * depth), 0))
 
-        bar = tk.Frame(row, width=theme.px(4), bg=theme.COLORS["primary"] if selected else bg)
+        marker_text = "▶" if current else ("●" if tuple(path) in breakpoints else " ")
+        marker = tk.Label(row, text=marker_text, bg=bg, width=2,
+                          fg=theme.COLORS["accent"] if current else theme.COLORS["danger"],
+                          font=theme.font(9, True), cursor="hand2")
+        marker.pack(side="left", padx=(theme.px(2), 0))
+        marker.bind("<Button-1>", lambda e, p=path: self._toggle_breakpoint(p))
+
+        bar = tk.Frame(row, width=theme.px(4),
+                       bg=theme.COLORS["accent"] if current else (
+                           theme.COLORS["primary"] if selected else bg))
         bar.pack(side="left", fill="y")
 
         # 先放置右侧按钮区，确保按钮（尤其“删除”）始终完整可见，
@@ -258,30 +351,42 @@ class ScriptPage(tk.Frame):
                         font=theme.font(10), anchor="w")
         desc.pack(side="left", fill="x", expand=True)
 
-        self._rows[path] = {"row": row, "bar": bar, "btns": btns, "desc": desc}
+        self._rows[path] = {"row": row, "bar": bar, "btns": btns, "desc": desc,
+                            "marker": marker}
         for widget in (row, bar, tag, desc):
             widget.bind("<Button-1>", lambda e, p=path: self._select_path(p))
 
-    def _paint_row(self, path, selected):
-        """只更新行的选中样式，避免为了高亮而重建整页控件。"""
+    def _paint_row(self, path, selected=None):
+        """只更新行的选中/当前执行/断点样式，避免为了高亮重建整页控件。"""
         info = self._rows.get(path)
         if not info:
             return
-        bg = SELECTED_BG if selected else theme.COLORS["surface"]
+        if selected is None:
+            selected = path == self.selected_path
+        current = self._is_current(path)
+        bg = self._row_bg(path, selected)
         info["row"].configure(bg=bg)
         info["btns"].configure(bg=bg)
         info["desc"].configure(bg=bg)
-        info["bar"].configure(bg=theme.COLORS["primary"] if selected else bg)
+        bar_color = theme.COLORS["accent"] if current else (
+            theme.COLORS["primary"] if selected else bg)
+        info["bar"].configure(bg=bar_color)
         for btn in info["btns"].winfo_children():
             btn.configure(bg=bg)
+        marker = info.get("marker")
+        if marker is not None:
+            breakpoints = (self.app.breakpoints_for(self.selected_id)
+                           if self.selected_id else set())
+            marker.configure(
+                text="▶" if current else ("●" if tuple(path) in breakpoints else " "),
+                bg=bg,
+                fg=theme.COLORS["accent"] if current else theme.COLORS["danger"])
 
     def _select_path(self, path):
-        if path == self.selected_path:
-            return
         old = self.selected_path
         self.selected_path = path
-        self._paint_row(old, False)
-        self._paint_row(path, True)
+        self._paint_row(old)
+        self._paint_row(path)
 
     # ------------------------------------------------------------ 脚本管理
     def _new_script(self):
@@ -450,23 +555,112 @@ class ScriptPage(tk.Frame):
         self._save_commands()
         self.reload()
 
-    def _play(self):
-        if self.app.player.running:
-            self.app.player.stop()
+    def _toggle_breakpoint(self, path=None):
+        macro = self._current()
+        if not macro:
+            messagebox.showinfo("断点", "请先选择一条脚本。", parent=self.app.root)
             return
+        target = self.selected_path if path is None else path
+        if target is None:
+            messagebox.showinfo("断点", "请先在列表中选择一条命令。", parent=self.app.root)
+            return
+        points = self.app.toggle_breakpoint(macro, target)
+        player = self.app.player
+        if (player.running and player.state is not None
+                and player.state.macro_id == macro.id):
+            player.state.options.breakpoints = set(points)
+        self._paint_row(target)
+
+    def _open_logs(self):
+        self.app.open_log_dialog()
+
+    def _import_project(self):
+        from .package_dialog import ImportPreviewDialog
+        path = filedialog.askopenfilename(
+            title="导入项目包或旧版 JSON", parent=self.app.root,
+            filetypes=[("连点器项目包", "*.ldq"), ("旧版 JSON", "*.json"),
+                       ("所有文件", "*.*")])
+        if path:
+            ImportPreviewDialog(self.app, path)
+
+    def _export_project(self):
+        from .package_dialog import export_project
+        macro = self._current()
+        if not macro:
+            messagebox.showinfo("导出脚本", "请先选择一条脚本。", parent=self.app.root)
+            return
+        export_project(self.app, [macro], owner=macro.name)
+
+    def _collect_options(self, dry_run=False, step_mode=False):
+        macro = self._current()
+        policy = FAILURE_MAP.get(self.failure_box.get(), "stop")
+        try:
+            retry_count = max(0, min(10, int(float(self.retry_count_var.get()))))
+        except (TypeError, ValueError):
+            retry_count = 2
+        try:
+            retry_delay = max(0.0, min(60.0, float(self.retry_delay_var.get())))
+        except (TypeError, ValueError):
+            retry_delay = 0.5
+        self.app.settings.update({
+            "failure_policy": policy,
+            "retry_count": retry_count,
+            "retry_delay": retry_delay,
+        })
+        try:
+            self.app.save_settings()
+        except Exception:
+            pass
+        breakpoints = self.app.breakpoints_for(macro.id) if macro else set()
+        return RunOptions(dry_run=dry_run, step_mode=step_mode,
+                          failure_policy=policy, retry_count=retry_count,
+                          retry_delay=retry_delay, breakpoints=breakpoints)
+
+    def _start_run(self, dry_run=False, step_mode=False):
+        if self.app.player.running:
+            return False
         macro = self._current()
         if not macro or not macro.commands:
-            messagebox.showinfo("播放脚本", "当前脚本还没有任何命令。", parent=self.app.root)
-            return
+            messagebox.showinfo("运行脚本", "当前脚本还没有任何命令。", parent=self.app.root)
+            return False
         try:
             binding = self.app.build_binding(macro)
         except Exception as exc:
             messagebox.showerror("窗口绑定", str(exc), parent=self.app.root)
-            return
+            return False
+        options = self._collect_options(dry_run=dry_run, step_mode=step_mode)
         self.app.stop_other_engines(except_="play")
         loop = LOOP_MAP.get(self.loop_box.get(), 1)
-        self.app.player.play(macro, loop, binding=binding)
+        self.app.player.play(macro, loop, binding=binding, options=options)
+        self._last_runtime_key = None
         self.reload()
+        return True
+
+    def _play(self):
+        if self.app.player.running:
+            self.app.player.stop()
+            return
+        self._start_run()
+
+    def _start_debug(self):
+        if self.app.player.running:
+            return
+        self._start_run(step_mode=True)
+
+    def _step(self):
+        player = self.app.player
+        if not player.running:
+            self._start_run(step_mode=True)
+            return
+        if not player.paused:
+            player.pause()
+            return
+        player.step()
+
+    def _start_dry_run(self):
+        if self.app.player.running:
+            return
+        self._start_run(dry_run=True)
 
     # ------------------------------------------------------------ 页面接口
     def on_show(self):
@@ -475,21 +669,83 @@ class ScriptPage(tk.Frame):
     def handle_hotkey(self):
         self._play()
 
+    def _progress_display(self):
+        player = self.app.player
+        if not player.running or player.state is None:
+            return "就绪"
+        state = player.state
+        if state.macro_id != self.selected_id:
+            return "另一条运行中：%s" % player.current_name
+        if state.waiting_window:
+            return "等待目标窗口激活…"
+        if player.paused:
+            reason = {"breakpoint": "断点", "step": "单步", "user": "手动"}.get(
+                state.paused_reason, "")
+            head = "已暂停（%s）" % reason if reason else "已暂停"
+        else:
+            head = "干跑中" if state.options.dry_run else "运行中"
+        progress = state.progress_text()
+        text = head + (" · " + progress if progress else "")
+        return text if len(text) <= 54 else text[:53] + "…"
+
     def tick(self):
-        playing = self.app.player.running
+        player = self.app.player
+        playing = player.running
+        state = self._running_state()
         macro = self._current()
+        current_path = tuple(state.current_path) if state and state.current_path else None
+
+        # 当前执行命令不在当前分页时自动翻页
+        if current_path is not None and macro and self._rows:
+            flat = self._flat_index(macro, current_path)
+            target_page = min(self._pages - 1, flat // PAGE_SIZE)
+            if target_page != self.page:
+                self.page = target_page
+                self.reload()
+                return
+
+        progress = self._progress_display()
+        runtime_key = (
+            playing, player.run_id, state.macro_id if state else None,
+            current_path, player.paused, player.paused_reason,
+            bool(state and state.waiting_window), player.mode,
+            progress, self.selected_id, self.selected_path,
+            tuple(sorted(self.app.breakpoints_for(self.selected_id)))
+            if self.selected_id else (),
+        )
+        if runtime_key != self._last_runtime_key:
+            self._last_runtime_key = runtime_key
+            for path in list(self._rows):
+                self._paint_row(path)
+            self.progress_label.config(
+                text=progress,
+                fg=theme.COLORS["text_muted"] if not playing else (
+                    theme.COLORS["danger"] if player.paused else theme.COLORS["primary"]))
+
         count = commands.count_commands(macro.commands) if macro else 0
-        key = (playing, self.selected_id, self.app.hotkey_display(), count)
+        key = (playing, self.selected_id, self.app.hotkey_display(), count,
+               player.paused, player.paused_reason)
         if key == self._last_key:
             return
         self._last_key = key
         hotkey = self.app.hotkey_display()
         if playing:
-            self.bar.set_segments([
-                {"text": "按 "},
-                {"chip": hotkey, "color": theme.COLORS["accent"]},
-                {"text": " 键停止运行「%s」" % self.app.player.current_name},
-            ])
+            if player.state is not None and player.state.macro_id != self.selected_id:
+                self.bar.set_segments([
+                    {"text": "正在运行「%s」" % player.current_name},
+                ])
+            elif player.paused:
+                self.bar.set_segments([
+                    {"text": "已暂停 · 点「单步」执行一条，点顶部「继续」恢复运行，按 "},
+                    {"chip": hotkey, "color": theme.COLORS["accent"]},
+                    {"text": " 停止"},
+                ])
+            else:
+                self.bar.set_segments([
+                    {"text": "按 "},
+                    {"chip": hotkey, "color": theme.COLORS["accent"]},
+                    {"text": " 键停止运行「%s」" % player.current_name},
+                ])
         elif macro:
             self.bar.set_segments([
                 {"text": "按 "},

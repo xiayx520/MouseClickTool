@@ -1,12 +1,12 @@
 """模板截图管理：缩略图列表、预览、单张删除与脚本引用统计。"""
 
-import os
 import tkinter as tk
 from tkinter import messagebox
+from pathlib import Path
 
 from PIL import Image, ImageTk
 
-from .. import commands, config, theme
+from .. import commands, config, template_store, theme
 from .common import WHITE, center_over, make_scroll_area
 
 
@@ -25,6 +25,8 @@ class TemplateManagerDialog:
         self.app = app
         self._thumbs = []
         self._refs = {}
+        self._external = {}
+        self._missing_refs = set()
         self._files = []
 
         self.top = tk.Toplevel(app.root)
@@ -41,6 +43,8 @@ class TemplateManagerDialog:
         self.summary.pack(side="left")
         self._button(header, "关闭", self.top.destroy, primary=False).pack(
             side="right", padx=(theme.px(6), 0))
+        self._button(header, "迁入外部图", self._migrate_external,
+                     primary=False).pack(side="right", padx=(theme.px(6), 0))
         self._button(header, "全部清除", self._clear_all, primary=False).pack(
             side="right", padx=(theme.px(6), 0))
         self._button(header, "刷新", self.reload, primary=True).pack(side="right")
@@ -84,22 +88,43 @@ class TemplateManagerDialog:
     # ------------------------------------------------------------ 数据
     def _build_refs(self):
         refs = {}
+        external = {}
+        missing = set()
         for macro in self.app.store.macros:
             if not getattr(macro, "is_script", False):
                 continue
             for _path, cmd, _depth in commands.flat_walk(macro.commands):
                 if cmd.get("type") not in ("image", "if"):
                     continue
-                image = cmd.get("image", "")
+                image = str(cmd.get("image", "") or "").strip()
                 if not image:
                     continue
-                key = os.path.normcase(os.path.abspath(image))
-                refs.setdefault(key, set()).add(macro.name)
+                ref, status = template_store.normalize_reference(
+                    image, copy_external=False)
+                if not ref:
+                    key = "invalid:" + image
+                    refs.setdefault(key, set()).add(macro.name)
+                    missing.add(key)
+                    continue
+                refs.setdefault(ref, set()).add(macro.name)
+                current = template_store.template_status(image)
+                if current == "external":
+                    external.setdefault(ref, set()).add(image)
+                elif status == "missing" or current == "missing":
+                    missing.add(ref)
+        self._external = external
+        self._missing_refs = missing
         return refs
 
-    def _ref_names(self, path):
-        key = os.path.normcase(os.path.abspath(path))
-        return sorted(self._refs.get(key, ()))
+    def _ref_names(self, ref):
+        try:
+            canonical = template_store.normalize_ref(ref)
+        except Exception:
+            try:
+                canonical = template_store.path_to_ref(ref)
+            except Exception:
+                canonical = str(ref)
+        return sorted(self._refs.get(canonical, ()))
 
     def reload(self):
         for child in self.list_inner.winfo_children():
@@ -121,9 +146,17 @@ class TemplateManagerDialog:
                 total += path.stat().st_size
             except OSError:
                 pass
-        self.summary.config(text="共 %d 张截图 · 占用 %s" % (count, _size_text(total)))
+        missing_count = len(self._missing_refs)
+        external_count = sum(len(v) for v in self._external.values())
+        summary = "共 %d 张截图 · 占用 %s" % (count, _size_text(total))
+        if missing_count:
+            summary += " · 缺失引用 %d" % missing_count
+        if external_count:
+            summary += " · 外部引用 %d" % external_count
+        self.summary.config(text=summary)
 
-        if not self._files:
+        self._missing_refs -= set(self._external)
+        if not self._files and not self._missing_refs and not self._external:
             self.list_area.pack_forget()
             self.empty.pack(fill="both", expand=True)
             return
@@ -132,6 +165,69 @@ class TemplateManagerDialog:
                             pady=(0, theme.px(14)))
         for path in self._files:
             self._make_row(path)
+        for ref, paths in sorted(self._external.items()):
+            self._make_alert_row(ref, "外部模板 · 尚未迁入项目目录\n%s"
+                                 % "\n".join(sorted(paths)), paths=paths)
+        for ref in sorted(self._missing_refs):
+            self._make_alert_row(ref, "模板缺失 · 运行到该命令会报错\n引用：%s"
+                                 % (ref if ref.startswith("invalid:") else ref),
+                                 paths=None)
+
+    def _make_alert_row(self, ref, detail, paths=None):
+        row = tk.Frame(self.list_inner, bg="#FFF4E5")
+        row.pack(fill="x", pady=theme.px(3))
+        btns = tk.Frame(row, bg="#FFF4E5")
+        btns.pack(side="right", padx=theme.px(10))
+        if paths:
+            self._small_button(btns, "迁入", self._migrate_external).pack(side="right")
+        info = tk.Frame(row, bg="#FFF4E5")
+        info.pack(side="left", fill="both", expand=True, padx=theme.px(12),
+                  pady=theme.px(8))
+        tk.Label(info, text=ref.replace("invalid:", "") if ref.startswith("invalid:") else ref,
+                 bg="#FFF4E5", fg=theme.COLORS["danger"], font=theme.font(10, True),
+                 anchor="w").pack(anchor="w")
+        tk.Label(info, text=detail, bg="#FFF4E5", fg=theme.COLORS["text"],
+                 font=theme.font(8), anchor="w", justify="left").pack(anchor="w")
+        refs = self._ref_names(ref)
+        if refs:
+            tk.Label(info, text="被引用：%s" % "、".join(refs), bg="#FFF4E5",
+                     fg=theme.COLORS["text_muted"], font=theme.font(8),
+                     anchor="w").pack(anchor="w")
+
+    def _migrate_external(self):
+        changed = 0
+        failed = []
+        for macro in self.app.store.macros:
+            if not getattr(macro, "is_script", False):
+                continue
+            for _path, cmd, _depth in commands.flat_walk(macro.commands):
+                if cmd.get("type") not in ("image", "if"):
+                    continue
+                image = str(cmd.get("image", "") or "").strip()
+                if not image or template_store.template_status(image) != "external":
+                    continue
+                try:
+                    ref = template_store.import_template_file(image)
+                except Exception as exc:
+                    failed.append("%s：%s" % (image, exc))
+                    continue
+                cmd["image"] = ref
+                changed += 1
+        if changed:
+            try:
+                self.app.store.save(force_backup=True, reason="迁移外部模板")
+            except Exception as exc:
+                messagebox.showerror("保存失败", str(exc), parent=self.top)
+                return
+        if failed:
+            messagebox.showwarning(
+                "迁入外部模板",
+                "已迁入 %d 处引用，%d 处失败：\n%s"
+                % (changed, len(failed), "\n".join(failed[:8])), parent=self.top)
+        elif changed == 0:
+            messagebox.showinfo("迁入外部模板", "没有需要迁入的外部模板引用。",
+                                parent=self.top)
+        self.reload()
 
     def _make_row(self, path):
         row = tk.Frame(self.list_inner, bg=theme.COLORS["surface"])

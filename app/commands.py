@@ -16,81 +16,18 @@
     列表路径：偶数长度，() 表示根列表，(索引, 分支) 表示某容器的子列表
 """
 
-MODIFIER_NAMES = {
-    "ctrl", "ctrl_l", "ctrl_r", "shift", "shift_l", "shift_r",
-    "alt", "alt_l", "alt_r", "alt_gr", "cmd", "cmd_l", "cmd_r",
-}
-
-MODIFIER_DISPLAY = {
-    "ctrl_l": "ctrl", "ctrl_r": "ctrl", "shift_l": "shift", "shift_r": "shift",
-    "alt_l": "alt", "alt_r": "alt", "cmd_l": "win", "cmd_r": "win",
-    "cmd": "win",
-}
-
-# 每种命令的展示名与参数字段
-COMMAND_SPECS = {
-    "move": {"label": "移动鼠标", "icon": "cursor", "fields": [
-        {"key": "x", "label": "X 坐标", "kind": "int", "default": 0},
-        {"key": "y", "label": "Y 坐标", "kind": "int", "default": 0},
-    ]},
-    "click": {"label": "鼠标点击", "icon": "cursor", "fields": [
-        {"key": "x", "label": "X 坐标", "kind": "int", "default": 0},
-        {"key": "y", "label": "Y 坐标", "kind": "int", "default": 0},
-        {"key": "button", "label": "鼠标键", "kind": "choice", "default": "left",
-         "options": [("left", "左键"), ("right", "右键"), ("middle", "中键")]},
-    ]},
-    "text": {"label": "输入文本", "icon": "text", "fields": [
-        {"key": "text", "label": "文本内容", "kind": "text", "default": ""},
-    ]},
-    "key": {"label": "按键/组合键", "icon": "key", "fields": [
-        {"key": "combo", "label": "按键", "kind": "hotkey", "default": "enter",
-         "hint": "点击「录入按键」后直接按下要使用的键，支持 Ctrl / Shift / Alt / Win 组合"},
-    ]},
-    "wait": {"label": "等待", "icon": "timer", "fields": [
-        {"key": "seconds", "label": "等待秒数", "kind": "float", "default": 1.0},
-    ]},
-    "scroll": {"label": "滚轮滚动", "icon": "scroll", "fields": [
-        {"key": "x", "label": "X 坐标", "kind": "int", "default": 0},
-        {"key": "y", "label": "Y 坐标", "kind": "int", "default": 0},
-        {"key": "dy", "label": "垂直滚动", "kind": "int", "default": -3,
-         "hint": "负数向下，正数向上"},
-        {"key": "dx", "label": "水平滚动", "kind": "int", "default": 0},
-    ]},
-    "image": {"label": "图像识别点击", "icon": "image", "fields": [
-        {"key": "image", "label": "模板截图", "kind": "image", "default": ""},
-        {"key": "region", "label": "搜索区域", "kind": "region", "default": "",
-         "hint": "留空为全屏；框选的区域不能小于模板，否则无法匹配"},
-        {"key": "threshold", "label": "相似度", "kind": "float", "default": 0.9,
-         "hint": "0.5 ~ 1.0，越大越严格"},
-        {"key": "action", "label": "动作", "kind": "choice", "default": "click",
-         "options": [("click", "点击"), ("move", "仅移动到")]},
-        {"key": "button", "label": "鼠标键", "kind": "choice", "default": "left",
-         "options": [("left", "左键"), ("right", "右键"), ("middle", "中键")]},
-        {"key": "offset_x", "label": "X 偏移", "kind": "int", "default": 0},
-        {"key": "offset_y", "label": "Y 偏移", "kind": "int", "default": 0},
-        {"key": "timeout", "label": "最长等待(秒)", "kind": "float", "default": 0.0,
-         "hint": "0 表示只找一次"},
-    ]},
-    "run": {"label": "启动程序", "icon": "run", "fields": [
-        {"key": "path", "label": "程序/文件", "kind": "file", "default": ""},
-        {"key": "args", "label": "启动参数", "kind": "text", "default": ""},
-    ]},
-    "loop": {"label": "循环", "icon": "loop", "container": True, "fields": [
-        {"key": "times", "label": "循环次数", "kind": "int", "default": 3,
-         "hint": "0 表示无限循环"},
-    ]},
-    "if": {"label": "条件判断", "icon": "if", "container": True, "fields": [
-        {"key": "image", "label": "模板截图", "kind": "image", "default": ""},
-        {"key": "region", "label": "搜索区域", "kind": "region", "default": "",
-         "hint": "留空为全屏；框选的区域不能小于模板，否则无法匹配"},
-        {"key": "threshold", "label": "相似度", "kind": "float", "default": 0.9,
-         "hint": "屏幕上能找到该图则条件成立"},
-    ]},
-}
-
-# 供界面“添加命令”菜单使用的顺序
-COMMAND_ORDER = ["move", "click", "text", "key", "wait", "scroll",
-                 "image", "run", "loop", "if"]
+from .command_registry import (  # noqa: F401  (兼容旧调用方)
+    COMMAND_ORDER,
+    COMMAND_SPECS,
+    MODIFIER_DISPLAY,
+    MODIFIER_NAMES,
+    _basename,
+    describe,
+    log_summary,
+    type_label,
+    validate_command,
+    validate_command_tree,
+)
 
 
 def new_command(cmd_type):
@@ -105,57 +42,6 @@ def new_command(cmd_type):
         cmd["then"] = []
         cmd["else"] = []
     return cmd
-
-
-def type_label(cmd_type):
-    spec = COMMAND_SPECS.get(cmd_type)
-    return spec["label"] if spec else cmd_type
-
-
-def describe(cmd):
-    """生成命令的一行中文描述。"""
-    t = cmd.get("type")
-    if t == "move":
-        return "移动到 (%s, %s)" % (cmd.get("x"), cmd.get("y"))
-    if t == "click":
-        label = {"left": "左键", "right": "右键", "middle": "中键"}.get(
-            cmd.get("button", "left"), "左键")
-        return "在 (%s, %s) %s单击" % (cmd.get("x"), cmd.get("y"), label)
-    if t == "text":
-        text = str(cmd.get("text", ""))
-        shown = text if len(text) <= 24 else text[:24] + "…"
-        return "输入文本「%s」" % shown
-    if t == "key":
-        return "按下按键 [%s]" % cmd.get("combo", "")
-    if t == "wait":
-        return "等待 %s 秒" % cmd.get("seconds", 0)
-    if t == "scroll":
-        return "在 (%s, %s) 滚动 %s" % (cmd.get("x"), cmd.get("y"), cmd.get("dy", 0))
-    if t == "image":
-        name = _basename(cmd.get("image", ""))
-        act = "点击" if cmd.get("action", "click") == "click" else "移动到"
-        scope = "，限定区域" if cmd.get("region") else ""
-        return "识别「%s」并%s（相似度 %s%s）" % (
-            name, act, cmd.get("threshold", 0.9), scope)
-    if t == "run":
-        text = "%s %s" % (_basename(cmd.get("path", "")), cmd.get("args", ""))
-        return "启动「%s」" % text.strip()
-    if t == "loop":
-        times = cmd.get("times", 1)
-        text = "无限循环" if int(times or 0) == 0 else "循环 %s 次" % times
-        return "%s（含 %d 条子命令）" % (text, len(cmd.get("children", [])))
-    if t == "if":
-        name = _basename(cmd.get("image", ""))
-        scope = "（限定区域）" if cmd.get("region") else ""
-        return "如果屏幕出现「%s」则执行…%s" % (name, scope)
-    return t or "未知命令"
-
-
-def _basename(path):
-    if not path:
-        return "未选择"
-    text = str(path).replace("\\", "/")
-    return text.rsplit("/", 1)[-1]
 
 
 # --------------------------------------------------------------- 树操作

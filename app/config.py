@@ -1,20 +1,46 @@
-"""应用常量、本地数据路径与配置读写。"""
+"""应用常量、本地数据路径与配置入口。"""
 
-import json
 import os
 from pathlib import Path
 
-APP_NAME = "连点器"
-APP_VERSION = "1.0.0"
-APP_ID = "liandianqi"
+from .version import APP_ID, APP_NAME, APP_VERSION, SCHEMA_VERSION
 
-# 数据目录：~/.liandianqi
-DATA_DIR = Path(os.path.expanduser("~")) / ".liandianqi"
-MACROS_FILE = DATA_DIR / "macros.json"
-SETTINGS_FILE = DATA_DIR / "settings.json"
-TEMPLATES_DIR = DATA_DIR / "templates"      # 图像识别模板截图
+DATA_DIR_ENV = "LIANDIANQI_DATA_DIR"
+
+
+def _initial_data_dir():
+    override = os.environ.get(DATA_DIR_ENV, "").strip()
+    if override:
+        return Path(os.path.expanduser(override)).resolve()
+    return Path(os.path.expanduser("~")) / ".liandianqi"
+
+
+def set_data_dir(path=None):
+    """切换数据目录并刷新所有派生路径。
+
+    传入 None 时按环境变量 ``LIANDIANQI_DATA_DIR`` 或默认的
+    ``~/.liandianqi`` 重新解析。测试用它在临时目录中隔离数据。
+    """
+    global DATA_DIR, MACROS_FILE, SETTINGS_FILE, TEMPLATES_DIR
+    global BACKUPS_DIR, DEBUG_STATE_FILE, LOGS_DIR
+    if path is None:
+        data_dir = _initial_data_dir()
+    else:
+        data_dir = Path(path).expanduser().resolve()
+    DATA_DIR = data_dir
+    MACROS_FILE = DATA_DIR / "macros.json"
+    SETTINGS_FILE = DATA_DIR / "settings.json"
+    TEMPLATES_DIR = DATA_DIR / "templates"      # 图像识别模板截图
+    BACKUPS_DIR = DATA_DIR / "backups"
+    DEBUG_STATE_FILE = DATA_DIR / "debug_state.json"
+    LOGS_DIR = DATA_DIR / "logs"
+    return DATA_DIR
+
+
+set_data_dir(None)
 
 DEFAULT_SETTINGS = {
+    "schema_version": SCHEMA_VERSION,
     "click_button": "left",     # left / middle / right
     "frequency": "1次/秒",       # 频率下拉选项
     "custom_value": "1",        # 自定义频率数值
@@ -37,6 +63,9 @@ DEFAULT_SETTINGS = {
     "bind_window": False,       # 是否启用窗口绑定
     "window_title": "",         # 绑定的目标窗口标题
     "window_require_foreground": True,  # 仅当目标窗口在前台时执行
+    "failure_policy": "stop",   # stop / continue / retry
+    "retry_count": 2,
+    "retry_delay": 0.5,
 }
 
 
@@ -81,30 +110,24 @@ def clear_templates():
 
 
 def load_json(path, default):
-    """安全读取 JSON，失败时返回默认值。"""
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+    """严格读取 JSON；失败时抛出 storage.DataFileError，不再静默吞掉。"""
+    from . import storage
+    return storage.load_json_strict(path, default)
 
 
-def save_json(path, data):
-    """原子写入 JSON。"""
-    ensure_dir()
-    tmp = str(path) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, str(path))
+def save_json(path, data, backup=False, reason="save"):
+    """原子写入 JSON（数据目录文件可要求先备份）。"""
+    from . import storage
+    return storage.atomic_write_json(path, data, backup=backup, reason=reason)
 
 
 def load_settings():
-    """读取设置，缺失项用默认值补齐。"""
-    settings = dict(DEFAULT_SETTINGS)
-    settings.update(load_json(SETTINGS_FILE, {}))
-    return settings
+    """读取设置，缺失项用默认值补齐；schema 迁移与备份由 storage 处理。"""
+    from . import storage
+    return storage.load_settings()
 
 
 def save_settings(settings):
-    """保存设置。"""
-    save_json(SETTINGS_FILE, settings)
+    """保存设置（覆盖前自动备份）。"""
+    from . import storage
+    storage.save_settings(settings)

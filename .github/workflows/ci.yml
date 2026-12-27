@@ -1,0 +1,121 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: Test, build and smoke test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install runtime and development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Compile check
+        run: |
+          python -m compileall -q app main.py build_exe.py build_installer.py installer_app.py
+
+      - name: Run tests with coverage gate
+        run: |
+          New-Item -ItemType Directory -Force -Path reports | Out-Null
+          python -m pytest -q --cov=app --cov-report=term-missing --cov-report=xml:reports/coverage.xml --junitxml=reports/pytest.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build portable exe
+        run: |
+          New-Item -ItemType Directory -Force -Path reports | Out-Null
+          python build_exe.py 2>&1 | Tee-Object -FilePath reports/build_exe.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test portable exe with isolated data dir
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path "dist\连点器.exe").Path
+          $dataDir = Join-Path $env:RUNNER_TEMP "liandianqi-selftest"
+          Remove-Item $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $env:LIANDIANQI_DATA_DIR = $dataDir
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = $exe
+          $psi.Arguments = "--selftest"
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.WorkingDirectory = (Get-Location).Path
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+          $stderrTask = $proc.StandardError.ReadToEndAsync()
+          $finished = $proc.WaitForExit(90000)
+          if (-not $finished) {
+            try { $proc.Kill() } catch {}
+            throw "selftest timed out after 90s"
+          }
+          $stdout = $stdoutTask.GetAwaiter().GetResult()
+          $stderr = $stderrTask.GetAwaiter().GetResult()
+          Write-Host "exit code: $($proc.ExitCode)"
+          Write-Host "stdout: $stdout"
+          Write-Host "stderr: $stderr"
+          if ($proc.ExitCode -ne 0) {
+            throw "selftest exited with code $($proc.ExitCode)"
+          }
+          if ($stdout -and ($stdout -notmatch "selftest ok")) {
+            throw "selftest stdout missing 'selftest ok': $stdout"
+          }
+          $resultPath = Join-Path $dataDir "selftest_result.json"
+          if (-not (Test-Path $resultPath)) {
+            throw "selftest_result.json not found in isolated data dir"
+          }
+          $result = Get-Content -Path $resultPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $result.ok) {
+            throw "selftest result not ok: $($result.error)"
+          }
+          if (-not (Test-Path (Join-Path $dataDir "settings.json"))) {
+            throw "selftest did not write settings.json into isolated data dir"
+          }
+          Write-Host "selftest passed: version $($result.version), data dir $dataDir"
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload failure logs and selftest data
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs
+          path: |
+            reports/
+            ${{ runner.temp }}/liandianqi-selftest/
+            build/
+          if-no-files-found: ignore
+          retention-days: 14

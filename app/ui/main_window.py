@@ -1,15 +1,21 @@
 """主窗口：无边框窗口、顶部导航、页面切换、托盘与引擎调度。"""
 
+import os
 import queue
+import tempfile
 import time
+import traceback
 import tkinter as tk
 from tkinter import messagebox
+from pathlib import Path
 
-from .. import config, theme, win_utils
+from .. import config, storage, theme, win_utils
+from ..diagnostics import RunLogStore
 from ..engine import ClickEngine, MacroPlayer, MouseRecorder
 from ..hotkeys import HotkeyManager
-from ..models import MacroStore
+from ..models import Macro, MacroStore
 from ..tray import Tray
+from ..version import SCHEMA_VERSION
 from ..widgets import IconButton, NavTab, RoundedButton, big_mouse, draw_round_rect
 from .common import make_combobox
 from .page_click import ClickPage
@@ -27,24 +33,48 @@ class App:
 
     def __init__(self, selftest=False):
         self.selftest = selftest
-        self.settings = config.load_settings()
-        if self.settings.get("stop_hotkey") == self.settings.get("hotkey"):
-            for name in ("F9", "F12", "F11", "F10"):
-                if name != self.settings.get("hotkey"):
-                    self.settings["stop_hotkey"] = name
-                    break
-            config.save_settings(self.settings)
-        self.store = MacroStore()
+        self.selftest_error = None
         self.queue = queue.Queue()
+        self.log_store = RunLogStore()
         self._drag_offset = None
         self._current_page = None
         self._status_text = None
         self._last_error = ""
         self._last_error_at = 0.0
+        self._startup_warnings = []
+        self._selftest_ok = False
 
         theme.enable_dpi_awareness()
         self.root = tk.Tk()
         theme.init_scale(self.root)
+        self.root.withdraw()
+
+        debug_state, debug_warning = storage.load_debug_state()
+        self.debug_state = debug_state
+        if debug_warning:
+            self._startup_warnings.append(debug_warning)
+
+        # 先恢复/读取数据，再构建依赖设置的窗口与引擎
+        self.settings = self._recover_and_load(
+            "settings", lambda: config.load_settings())
+        if self.settings.get("stop_hotkey") == self.settings.get("hotkey"):
+            for name in ("F9", "12", "F11", "F10"):
+                candidate = name if name.startswith("F") else "F" + name
+                if candidate != self.settings.get("hotkey"):
+                    self.settings["stop_hotkey"] = candidate
+                    break
+            self.save_settings()
+
+        doc, warnings = self._recover_and_load(
+            "macros", lambda: storage.load_macros_file())
+        self.store = MacroStore(auto_load=False)
+        self.store.macros = [Macro.from_dict(m) for m in doc.get("macros", [])]
+        self.store.migration_warnings = list(warnings or [])
+        if self.store.migration_warnings:
+            self._startup_warnings.append(
+                "旧数据已迁移，以下模板需要处理：\n" +
+                "\n".join("· " + w for w in self.store.migration_warnings[:10]))
+
         self.root.title(config.APP_NAME)
         self.root.overrideredirect(True)
         self.root.resizable(False, False)
@@ -56,14 +86,16 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
         # 引擎
-        self.clicker = ClickEngine(on_change=self._notify_state)
+        self.clicker = ClickEngine(on_change=self._notify_state,
+                                   on_error=self._notify_error)
         self.recorder = MouseRecorder(on_change=self._notify_state)
         self.recorder.record_moves = self.settings["record_moves"]
         self.recorder.record_keys = self.settings.get("record_keys", True)
         self._update_ignore_keys()
         self.clicker.configure(button=self.settings["click_button"])
         self.player = MacroPlayer(on_change=self._notify_state,
-                                  on_error=self._notify_error)
+                                  on_error=self._notify_error,
+                                  on_event=self._notify_run_event)
         self.player.speed = float(self.settings.get("playback_speed", 1.0))
         self.hotkeys = HotkeyManager(self._on_hotkey, self.settings["hotkey"])
         self.stop_hotkeys = HotkeyManager(self._on_stop_hotkey,
@@ -74,6 +106,7 @@ class App:
         self._build_nav()
         self._build_pages()
         self._select(0)
+        self.root.deiconify()
 
         if not selftest:
             self.hotkeys.start()
@@ -82,9 +115,65 @@ class App:
                              on_toggle_click=self._tray_toggle_click,
                              on_quit=self._tray_quit)
             self.tray.run()
+            if self._startup_warnings:
+                self.root.after(250, self._show_startup_warnings)
 
         self.root.after(150, self.root.focus_force)
         self.root.after(90, self._poll)
+
+    # ------------------------------------------------------------ 启动恢复
+    def _recover_and_load(self, kind, loader):
+        while True:
+            try:
+                return loader()
+            except storage.DataFileError as exc:
+                if self.selftest:
+                    raise
+                from .recovery_dialog import RecoveryDialog, open_file_location
+                path = config.MACROS_FILE if kind == "macros" else config.SETTINGS_FILE
+                backups = storage.list_backups(path)
+                action = RecoveryDialog(
+                    self.root, kind, str(exc), path, backups).show()
+                if action == "exit":
+                    try:
+                        self.root.destroy()
+                    except tk.TclError:
+                        pass
+                    raise SystemExit(0)
+                if action == "open":
+                    open_file_location(path)
+                    continue
+                if action == "restore":
+                    if not backups:
+                        messagebox.showwarning(
+                            "数据恢复", "没有可用的备份文件，请选择其他方式。",
+                            parent=self.root)
+                        continue
+                    try:
+                        storage.restore_backup(backups[0], path)
+                    except Exception as restore_exc:
+                        messagebox.showerror(
+                            "数据恢复", "恢复备份失败：%s" % restore_exc,
+                            parent=self.root)
+                    continue
+                if action == "empty":
+                    try:
+                        storage.quarantine_file(path)
+                        if kind == "macros":
+                            storage.reset_macros_file()
+                        else:
+                            storage.reset_settings_file()
+                    except Exception as reset_exc:
+                        messagebox.showerror(
+                            "数据恢复", "清空损坏数据失败：%s" % reset_exc,
+                            parent=self.root)
+                    continue
+
+    def _show_startup_warnings(self):
+        messagebox.showwarning(
+            "数据迁移提示",
+            "已为旧版数据创建备份并升级格式，请注意以下事项：\n\n" +
+            "\n".join(self._startup_warnings[:8]), parent=self.root)
 
     # ------------------------------------------------------------ 窗口
     def _center_window(self):
@@ -228,6 +317,40 @@ class App:
     def _notify_error(self, message):
         self.queue.put(("error", message))
 
+    def _notify_run_event(self, event):
+        self.queue.put(("run_event", event))
+
+    def open_log_dialog(self):
+        from .log_dialog import LogDialog
+        LogDialog(self)
+
+    def breakpoints_for(self, macro_id):
+        return storage.get_breakpoints(self.debug_state, macro_id)
+
+    def toggle_breakpoint(self, macro, path):
+        points = self.breakpoints_for(macro.id)
+        path = tuple(path)
+        if path in points:
+            points.discard(path)
+        else:
+            points.add(path)
+        storage.set_breakpoints(self.debug_state, macro.id, points)
+        try:
+            storage.save_debug_state(self.debug_state)
+        except storage.DataFileError as exc:
+            self._show_error("保存断点失败：%s" % exc)
+        return points
+
+    def after_import(self, imported):
+        if imported:
+            first = imported[0]
+            self.macro_page.selected_id = first.id
+        self.macro_page.reload()
+        if imported and imported[0].is_script:
+            self.script_page.selected_id = imported[0].id
+            self.script_page.selected_path = None
+        self.script_page.reload()
+
     def _on_hotkey(self):
         self.queue.put(("hotkey", None))
 
@@ -321,14 +444,18 @@ class App:
         origin = win_utils.client_origin(hwnd)
         if origin is None:
             raise RuntimeError("目标窗口「%s」当前已最小化，无法定位。" % title)
-        if macro.window_title != title:
-            # 首次绑定该宏/脚本，或目标窗口已变更：以当前位置作为坐标基准
+        anchor_invalid = not bool(getattr(macro, "window_anchor_valid", True))
+        if anchor_invalid or macro.window_title != title:
+            # 首次绑定、导入后的重新锚定，或目标窗口已变更：以当前位置为坐标基准
             macro.window_title = title
             macro.window_x, macro.window_y = origin
+            macro.window_anchor_valid = True
             self.store.save()
-        dx = origin[0] - int(macro.window_x)
-        dy = origin[1] - int(macro.window_y)
+        base_x, base_y = int(macro.window_x), int(macro.window_y)
+        dx = origin[0] - base_x
+        dy = origin[1] - base_y
         return {"hwnd": hwnd, "title": title, "dx": dx, "dy": dy,
+                "base_x": base_x, "base_y": base_y,
                 "require_foreground": bool(
                     self.settings.get("window_require_foreground", True))}
 
@@ -359,11 +486,13 @@ class App:
             self.click_page.handle_hotkey()
         elif kind == "error":
             self._show_error(payload)
+        elif kind == "run_event":
+            self.log_store.ingest(payload)
         elif kind == "stop_all":
             self.stop_all()
 
     def _show_error(self, message):
-        """显示脚本执行错误，同一错误短时间内只提示一次。"""
+        """显示执行错误，同一错误短时间内只提示一次；完整内容保留在运行日志。"""
         if not message:
             return
         now = time.time()
@@ -371,7 +500,8 @@ class App:
             return
         self._last_error = message
         self._last_error_at = now
-        messagebox.showerror("执行失败", message, parent=self.root)
+        if not self.selftest:
+            messagebox.showerror("执行失败", message, parent=self.root)
 
     def _update_status(self):
         if self.clicker.running:
@@ -385,12 +515,18 @@ class App:
         elif self.recorder.recording:
             text = "录制中 · 已记录 %d 个动作" % len(self.recorder.events)
         elif self.player.running:
+            prefix = "干跑" if self.player.mode == "dry_run" else "运行"
             if getattr(self.player, "waiting_window", False):
                 text = "等待目标窗口激活…"
             elif getattr(self.player, "paused", False):
-                text = "已暂停 · %s" % self.player.current_name
+                reason = {"breakpoint": "断点", "step": "单步"}.get(
+                    self.player.paused_reason, "")
+                text = "已暂停%s · %s" % ("（%s）" % reason if reason else "",
+                                          self.player.current_name)
             else:
-                text = "回放中 · %s" % self.player.current_name
+                progress = (" · 第 %d 步" % self.player.step_count
+                            if self.player.step_count else "")
+                text = "%s中%s" % (prefix, progress)
         else:
             text = "就绪"
         self.pause_btn.set_enabled(self.player.running)
@@ -399,6 +535,39 @@ class App:
         if text != self._status_text:
             self._status_text = text
             self.status_label.config(text=text)
+
+    # ------------------------------------------------------------ 自检
+    def selftest_check(self):
+        """校验页面可构建、设置可读写、宏存储在隔离临时目录可往返。"""
+        for index in range(len(self.pages)):
+            self._select(index)
+            self.root.update_idletasks()
+        self._select(0)
+
+        self.save_settings()
+        loaded = config.load_settings()
+        if loaded.get("hotkey") != self.settings.get("hotkey"):
+            raise RuntimeError("settings roundtrip mismatch")
+        if loaded.get("schema_version") != SCHEMA_VERSION:
+            raise RuntimeError("settings schema_version mismatch")
+
+        config.ensure_dir()
+        with tempfile.TemporaryDirectory(prefix="selftest-", dir=str(config.DATA_DIR)) as tmp:
+            path = Path(tmp) / "macros.json"
+            storage.save_macros_document({"macros": []}, path=path, backup=False)
+            doc, warnings = storage.load_macros_file(path, auto_migrate=False)
+            if doc.get("schema_version") != SCHEMA_VERSION or doc.get("macros") != []:
+                raise RuntimeError("macros roundtrip mismatch")
+        probe = config.DATA_DIR / "selftest.json"
+        storage.atomic_write_json(probe, {"ok": True})
+        if storage.load_json_strict(probe) != {"ok": True}:
+            raise RuntimeError("data directory is not writable")
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        self.root.update_idletasks()
+        return True
 
     # ------------------------------------------------------------ 退出
     def quit(self):
@@ -419,9 +588,22 @@ class App:
 
 
 def run(selftest=False):
-    """启动应用。selftest 用于自动化冒烟测试（自动关闭窗口）。"""
+    """启动应用。selftest 用于自动化冒烟测试（用完即自动关闭）。"""
     app = App(selftest=selftest)
     if selftest:
-        app.root.after(1500, app.quit)
+        def finish():
+            try:
+                app.selftest_check()
+                app._selftest_ok = True
+            except Exception:
+                app.selftest_error = traceback.format_exc()
+            finally:
+                app.quit()
+        app.root.after(250, finish)
     app.root.mainloop()
+    if selftest:
+        if app.selftest_error:
+            raise RuntimeError("selftest failed:\n" + app.selftest_error)
+        if not app._selftest_ok:
+            raise RuntimeError("selftest did not complete")
     return app

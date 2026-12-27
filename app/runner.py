@@ -1,0 +1,751 @@
+"""脚本与录制事件执行器：调试控制、干跑、失败策略和命令级事件。"""
+
+import logging
+import os
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+from . import command_registry, template_store, vision
+from .diagnostics import RunEvent
+from .input_keys import key_from_event
+from .version import APP_VERSION
+
+LOGGER = logging.getLogger(__name__)
+
+
+class CommandExecutionError(Exception):
+    """命令执行失败的统一异常类型。"""
+
+
+class RunStoppedOnError(Exception):
+    """失败策略为 stop 时，用于中断整次运行。"""
+
+
+@dataclass
+class RunOptions:
+    dry_run: bool = False
+    step_mode: bool = False
+    start_paused: bool = False
+    failure_policy: str = "stop"      # stop / continue / retry
+    retry_count: int = 0
+    retry_delay: float = 0.0
+    breakpoints: set = field(default_factory=set)
+
+    def __post_init__(self):
+        self.breakpoints = set(tuple(p) for p in (self.breakpoints or ()))
+        if self.failure_policy not in ("stop", "continue", "retry"):
+            self.failure_policy = "stop"
+        self.retry_count = max(0, min(10, int(self.retry_count or 0)))
+        self.retry_delay = max(0.0, float(self.retry_delay or 0.0))
+
+    @property
+    def mode(self):
+        return "dry_run" if self.dry_run else "run"
+
+    def to_log_dict(self):
+        return {
+            "dry_run": self.dry_run,
+            "step_mode": self.step_mode,
+            "failure_policy": self.failure_policy,
+            "retry_count": self.retry_count,
+            "retry_delay": self.retry_delay,
+            "breakpoint_count": len(self.breakpoints),
+        }
+
+
+@dataclass
+class RunState:
+    run_id: str
+    macro_id: str
+    macro_name: str
+    options: RunOptions
+    binding: dict = None
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    pause_event: threading.Event = field(default_factory=threading.Event)
+    speed: float = 1.0
+    current_path: tuple = ()
+    current_summary: str = ""
+    current_type: str = ""
+    step_count: int = 0
+    total_commands: int = 0
+    cycle: int = 0
+    loop_stack: list = field(default_factory=list)
+    paused_reason: str = ""
+    waiting_window: bool = False
+    step_once: bool = False
+    exit_reason: str = ""
+    status: str = "running"
+
+    @property
+    def dry_run(self):
+        return self.options.dry_run
+
+    @property
+    def paused(self):
+        return self.pause_event.is_set()
+
+    def progress_text(self):
+        parts = []
+        if self.options.dry_run:
+            parts.append("干跑")
+        if self.step_count:
+            parts.append("第 %d 步" % self.step_count)
+        if self.loop_stack:
+            record = None
+            for item in reversed(self.loop_stack):
+                if item.get("total"):
+                    record = item
+                    break
+            if record:
+                parts.append("循环 %d/%d" % (record.get("current", 0),
+                                             record.get("total", 0)))
+            elif self.loop_stack[-1].get("infinite"):
+                parts.append("无限循环第 %d 轮" % self.loop_stack[-1].get("current", 0))
+        if self.current_summary:
+            parts.append(self.current_summary)
+        return " · ".join(parts)
+
+
+class ScriptRunner:
+    """在后台线程中执行命令树或录制事件，所有副作用都经 runtime 注入。"""
+
+    def __init__(self, runtime, emit_callback=None, on_error=None):
+        self.runtime = runtime
+        self.input = runtime.input
+        self.screen = runtime.screen
+        self.window = runtime.window
+        self.sleeper = runtime.sleeper
+        self.emit_callback = emit_callback
+        self.on_error = on_error
+        self.state = None
+        self._seq = 0
+        self._seq_lock = threading.Lock()
+
+    # ------------------------------------------------------------ 事件
+    def attach(self, state):
+        """绑定本次 RunState；同一轮运行跨循环复用序号，新一轮从 1 开始。"""
+        if self.state is not state:
+            with self._seq_lock:
+                self._seq = 0
+        self.state = state
+
+    def _emit(self, kind, level="info", summary="", status="",
+              path=None, command_type="", elapsed_ms=0, attempt=1,
+              detail=None):
+        state = self.state
+        if state is None:
+            return None
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        ev = RunEvent(
+            kind=kind, run_id=state.run_id, seq=seq,
+            ts=time.time(), level=level,
+            macro_id=state.macro_id, macro_name=state.macro_name,
+            mode=state.options.mode,
+            cycle=state.cycle,
+            path=list(state.current_path if path is None else path),
+            command_type=command_type or state.current_type,
+            summary=summary, status=status, elapsed_ms=int(elapsed_ms),
+            attempt=attempt, detail=dict(detail or {}),
+        )
+        self._deliver(ev)
+        return ev
+
+    def emit_control(self, kind, summary="", detail=None, level="info"):
+        """供主线程记录暂停/继续等控制事件。"""
+        state = self.state
+        if state is None:
+            return None
+        return self._emit(kind, level=level, summary=summary, detail=detail)
+
+    def _deliver(self, ev):
+        if not self.emit_callback:
+            return
+        try:
+            self.emit_callback(ev)
+        except Exception:
+            LOGGER.exception("运行事件回调失败")
+
+    def _report_error(self, message):
+        if self.on_error:
+            try:
+                self.on_error(message)
+            except Exception:
+                LOGGER.exception("错误回调失败")
+
+    # ------------------------------------------------------------ 入口
+    def run_commands(self, commands, state, cycle=1):
+        self.attach(state)
+        state.cycle = cycle
+        try:
+            self._exec_block(commands, (), state)
+        except RunStoppedOnError as exc:
+            state.status = "failed"
+            state.exit_reason = str(exc)
+            return state.exit_reason
+        if state.stop_event.is_set():
+            state.status = "stopped"
+            state.exit_reason = "用户停止"
+        return state.exit_reason
+
+    def run_events(self, events, state, cycle=1):
+        self.attach(state)
+        state.cycle = cycle
+        prev_t = 0.0
+        try:
+            for index, ev in enumerate(events):
+                if state.stop_event.is_set():
+                    break
+                delay = (float(ev.get("t", 0)) - prev_t) / 1000.0
+                prev_t = float(ev.get("t", 0))
+                if not state.dry_run and delay > 0:
+                    if not self._sleep(delay, state):
+                        break
+                if not self._wait_ready(state):
+                    break
+                self._run_event_with_policy(ev, index, state)
+        except RunStoppedOnError as exc:
+            state.status = "failed"
+            state.exit_reason = str(exc)
+            return state.exit_reason
+        if state.stop_event.is_set():
+            state.status = "stopped"
+            state.exit_reason = "用户停止"
+        return state.exit_reason
+
+    # ------------------------------------------------------------ 调试等待
+    def _wait_paused(self, state):
+        while state.pause_event.is_set():
+            if state.stop_event.is_set():
+                return False
+            self.sleeper.tick(0.02)
+        return not state.stop_event.is_set()
+
+    def _before_command(self, path, cmd, state):
+        if state.stop_event.is_set():
+            return False
+        options = state.options
+        reason = ""
+        if tuple(path) in options.breakpoints:
+            reason = "breakpoint"
+        elif options.step_mode and not state.step_once:
+            reason = "step"
+        if reason:
+            state.paused_reason = reason
+            state.pause_event.set()
+            self._emit(
+                "breakpoint" if reason == "breakpoint" else "pause",
+                summary="命中断点，已暂停" if reason == "breakpoint" else "单步暂停",
+                detail={"reason": reason, "path": list(path)},
+                path=path, command_type=cmd.get("type", ""))
+        if state.pause_event.is_set():
+            if not state.paused_reason:
+                state.paused_reason = "user"
+            if not self._wait_paused(state):
+                return False
+        state.step_once = False
+        state.paused_reason = ""
+        return not state.stop_event.is_set()
+
+    def _wait_ready(self, state):
+        """等待暂停解除与目标窗口前台条件；返回 False 表示停止。"""
+        if state.stop_event.is_set():
+            return False
+        if state.pause_event.is_set():
+            if not state.paused_reason:
+                state.paused_reason = "user"
+            if not self._wait_paused(state):
+                return False
+            # 如果在命令执行途中被暂停再单步，单次令牌不跨过下一个命令边界
+            state.step_once = False
+            state.paused_reason = ""
+        binding = state.binding
+        if not binding or not binding.get("require_foreground") or state.dry_run:
+            return True
+        while True:
+            if state.stop_event.is_set():
+                return False
+            if state.pause_event.is_set():
+                if not self._wait_paused(state):
+                    return False
+            hwnd = self._resolve_hwnd(binding)
+            if hwnd and self.window.is_foreground(hwnd):
+                if state.waiting_window:
+                    state.waiting_window = False
+                    self._emit("window_ready", summary="目标窗口已激活",
+                               detail={"title": binding.get("title", "")})
+                return True
+            if not state.waiting_window:
+                state.waiting_window = True
+                self._emit("wait_window", level="warning",
+                           summary="等待目标窗口激活…",
+                           detail={"title": binding.get("title", "")})
+            self.sleeper.tick(0.05)
+
+    def _resolve_hwnd(self, binding):
+        hwnd = binding.get("hwnd")
+        if hwnd and self.window.is_window(hwnd):
+            return hwnd
+        hwnd = self.window.find(binding.get("title", ""))
+        binding["hwnd"] = hwnd
+        return hwnd
+
+    def _current_offset(self, state):
+        binding = state.binding
+        if not binding:
+            return 0, 0
+        if "base_x" in binding and "base_y" in binding:
+            hwnd = self._resolve_hwnd(binding)
+            origin = self.window.client_origin(hwnd) if hwnd else None
+            if origin is not None:
+                return (int(origin[0]) - int(binding["base_x"]),
+                        int(origin[1]) - int(binding["base_y"]))
+        return int(binding.get("dx", 0)), int(binding.get("dy", 0))
+
+    def _sleep(self, seconds, state):
+        if state.dry_run:
+            return True
+        try:
+            return self.sleeper.sleep(seconds, state.stop_event,
+                                      state.pause_event, state.speed)
+        except Exception:
+            LOGGER.exception("等待发生异常")
+            return False
+
+    # ------------------------------------------------------------ 命令树
+    def _exec_block(self, items, base_path, state):
+        if not isinstance(items, list):
+            raise CommandExecutionError("命令分支不是列表")
+        for index, cmd in enumerate(items):
+            if state.stop_event.is_set():
+                return "stopped"
+            path = tuple(base_path) + (index,)
+            state.current_path = path
+            state.current_type = cmd.get("type", "") if isinstance(cmd, dict) else ""
+            summary = command_registry.log_summary(cmd) if isinstance(cmd, dict) else "无效命令"
+            state.current_summary = summary
+            if not self._before_command(path, cmd, state):
+                return "stopped"
+            status = self._execute_with_policy(cmd, path, state)
+            if status == "stopped":
+                return "stopped"
+        return "done"
+
+    def _execute_with_policy(self, cmd, path, state):
+        options = state.options
+        state.step_count += 1
+        step_no = state.step_count
+        summary = command_registry.log_summary(cmd) if isinstance(cmd, dict) else "无效命令"
+        cmd_type = cmd.get("type", "") if isinstance(cmd, dict) else ""
+        self._emit("command_start", summary=summary, path=path,
+                   command_type=cmd_type,
+                   detail={"step": step_no, "path": list(path)})
+        started = time.perf_counter()
+        attempts = 1 + options.retry_count if options.failure_policy == "retry" else 1
+        last_message = ""
+        for attempt in range(1, attempts + 1):
+            if state.stop_event.is_set():
+                self._emit("command_end", status="stopped", path=path,
+                           command_type=cmd_type, summary=summary,
+                           elapsed_ms=(time.perf_counter() - started) * 1000,
+                           attempt=attempt, detail={"step": step_no})
+                return "stopped"
+            try:
+                self._dispatch_command(cmd, path, state)
+                if state.stop_event.is_set():
+                    self._emit("command_end", status="stopped", path=path,
+                               command_type=cmd_type, summary=summary,
+                               elapsed_ms=(time.perf_counter() - started) * 1000,
+                               attempt=attempt, detail={"step": step_no})
+                    return "stopped"
+                detail = {"step": step_no}
+                if state.dry_run:
+                    detail["simulated"] = True
+                self._emit("command_end", status="ok", path=path,
+                           command_type=cmd_type, summary=summary,
+                           elapsed_ms=(time.perf_counter() - started) * 1000,
+                           attempt=attempt, detail=detail)
+                return "ok"
+            except RunStoppedOnError:
+                raise
+            except Exception as exc:
+                if state.stop_event.is_set():
+                    return "stopped"
+                message = "命令「%s」执行失败：%s" % (
+                    command_registry.type_label(cmd_type), exc)
+                last_message = message
+                if attempt < attempts:
+                    self._emit("retry", level="warning", path=path,
+                               command_type=cmd_type,
+                               summary="「%s」失败，准备第 %d 次重试" % (
+                                   command_registry.type_label(cmd_type), attempt),
+                               attempt=attempt,
+                               detail={"step": step_no, "error": message})
+                    if not self._sleep(options.retry_delay, state):
+                        return "stopped"
+                    if not self._wait_ready(state):
+                        return "stopped"
+                    continue
+                self._emit("error", level="error", path=path,
+                           command_type=cmd_type,
+                           summary="命令「%s」执行失败" % command_registry.type_label(cmd_type),
+                           status="error", elapsed_ms=(time.perf_counter() - started) * 1000,
+                           attempt=attempt,
+                           detail={"step": step_no, "error": message,
+                                   "path": list(path)})
+                self._report_error(message)
+                if options.failure_policy == "continue":
+                    return "continue"
+                state.exit_reason = message
+                raise RunStoppedOnError(message)
+        return "stopped"
+
+    def _dispatch_command(self, cmd, path, state):
+        if not isinstance(cmd, dict):
+            raise CommandExecutionError("命令必须是对象")
+        command_registry.validate_runtime(cmd)
+        if not self._wait_ready(state):
+            return
+        cmd_type = cmd.get("type")
+        handler_name = command_registry.handler_for(cmd_type)
+        handler = getattr(self, handler_name, None) if handler_name else None
+        if handler is None:
+            raise CommandExecutionError("未实现的命令类型：%s" % cmd_type)
+        ox, oy = self._current_offset(state)
+        handler(cmd, path, state, ox, oy)
+
+    # ------------------------------------------------------------ 各命令处理
+    def _cmd_move(self, cmd, path, state, ox, oy):
+        x = int(cmd.get("x", 0)) + ox
+        y = int(cmd.get("y", 0)) + oy
+        if state.dry_run:
+            return
+        self.input.move(x, y)
+
+    def _cmd_click(self, cmd, path, state, ox, oy):
+        x = int(cmd.get("x", 0)) + ox
+        y = int(cmd.get("y", 0)) + oy
+        if state.dry_run:
+            return
+        self.input.click(x, y, cmd.get("button", "left"))
+
+    def _cmd_scroll(self, cmd, path, state, ox, oy):
+        x = int(cmd.get("x", 0)) + ox
+        y = int(cmd.get("y", 0)) + oy
+        if state.dry_run:
+            return
+        self.input.scroll(x, y, int(cmd.get("dx", 0)), int(cmd.get("dy", 0)))
+
+    def _cmd_text(self, cmd, path, state, ox, oy):
+        if state.dry_run:
+            return
+        self.input.type_text(str(cmd.get("text", "")))
+
+    def _cmd_key(self, cmd, path, state, ox, oy):
+        if state.dry_run:
+            return
+        self.input.press_combo(str(cmd.get("combo", "")))
+
+    def _cmd_wait(self, cmd, path, state, ox, oy):
+        seconds = max(0.0, float(cmd.get("seconds", 0)))
+        if state.dry_run:
+            return
+        if not self._sleep(seconds, state):
+            return
+
+    def _cmd_run(self, cmd, path, state, ox, oy):
+        target, absolute, args = self._resolve_run_target(cmd)
+        if state.dry_run:
+            return
+        ext = os.path.splitext(target)[1].lower()
+        if ext == ".lnk" or ext not in (".exe", ".com", ".bat", ".cmd"):
+            self._startfile(target)
+            return
+        cwd = os.path.dirname(absolute) if absolute else None
+        try:
+            subprocess.Popen([target] + args, cwd=cwd)
+        except OSError as exc:
+            try:
+                self._startfile(target)
+            except OSError:
+                raise CommandExecutionError("启动程序失败：%s" % exc)
+
+    def _resolve_run_target(self, cmd):
+        path_value = str(cmd.get("path", "")).strip()
+        if not path_value:
+            raise CommandExecutionError("未选择要启动的程序")
+        if len(path_value) >= 2 and path_value[0] == path_value[-1] and path_value[0] in "\"'":
+            path_value = path_value[1:-1].strip()
+        path_value = os.path.expandvars(os.path.expanduser(path_value))
+        args_text = str(cmd.get("args", "") or "").strip()
+        try:
+            arg_list = shlex.split(args_text, posix=False) if args_text else []
+        except ValueError:
+            arg_list = [args_text] if args_text else []
+        arg_list = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a
+                    for a in arg_list]
+        resolved = path_value
+        if not os.path.isabs(resolved) and not os.path.exists(resolved):
+            found = shutil.which(resolved)
+            if found:
+                resolved = found
+        if not os.path.exists(resolved):
+            raise CommandExecutionError("找不到程序或文件：%s" % path_value)
+        absolute = os.path.abspath(resolved) if os.path.isabs(resolved) else None
+        return resolved, absolute, arg_list
+
+    def _startfile(self, target):
+        try:
+            startfile = getattr(os, "startfile", None)
+            if startfile is None:
+                raise OSError("当前系统不支持 ShellExecute")
+            startfile(target)
+        except OSError as exc:
+            raise CommandExecutionError("启动程序失败：%s" % exc)
+
+    def _load_template_for(self, cmd):
+        ref = str(cmd.get("image", "") or "").strip()
+        if not ref:
+            raise CommandExecutionError("未选择模板截图")
+        try:
+            path = template_store.resolve_template_ref(ref)
+        except template_store.TemplateError as exc:
+            raise CommandExecutionError("模板引用非法：%s" % exc)
+        if not path.is_file():
+            raise CommandExecutionError("模板文件不存在：%s" % ref)
+        try:
+            template = self.screen.load_template(path)
+        except Exception as exc:
+            raise CommandExecutionError("无法读取模板「%s」：%s" % (ref, exc))
+        if template is None or getattr(template, "size", 0) == 0:
+            raise CommandExecutionError("模板图片无效：%s" % ref)
+        return ref, template
+
+    def _parse_region_for(self, cmd, template):
+        try:
+            region = command_registry.parse_region_text(cmd.get("region", ""))
+        except ValueError as exc:
+            raise CommandExecutionError(str(exc))
+        if region is not None:
+            th, tw = template.shape[:2]
+            rw, rh = region[2] - region[0], region[3] - region[1]
+            if rw < tw or rh < th:
+                raise CommandExecutionError(
+                    "搜索区域(%d×%d)小于模板(%d×%d)，请扩大搜索区域或清除区域"
+                    % (rw, rh, tw, th))
+        return region
+
+    def _match_template(self, cmd, template, state):
+        region = self._parse_region_for(cmd, template)
+        threshold = float(cmd.get("threshold", 0.9))
+        hit = vision.match_template(
+            self.screen.grab(), template, threshold=None, region=region)
+        if hit is None:
+            raise CommandExecutionError("模板无法用于匹配（尺寸异常或画面无有效特征）")
+        return hit, threshold, region
+
+    def _cmd_image(self, cmd, path, state, ox, oy):
+        ref, template = self._load_template_for(cmd)
+        region = self._parse_region_for(cmd, template)
+        threshold = float(cmd.get("threshold", 0.9))
+        timeout = max(0.0, float(cmd.get("timeout", 0.0) or 0.0))
+        deadline = time.perf_counter() + timeout
+        best_score = None
+        attempts = 0
+        match = None
+        while True:
+            if state.stop_event.is_set():
+                return
+            if not self._wait_ready(state):
+                return
+            screen = self.screen.grab()
+            hit = vision.match_template(
+                screen, template, threshold=None, region=region)
+            attempts += 1
+            if hit is None:
+                raise CommandExecutionError(
+                    "模板无法用于匹配（尺寸异常或画面无有效特征）")
+            if best_score is None or hit[2] > best_score:
+                best_score = hit[2]
+            if hit[2] >= threshold:
+                match = hit
+                break
+            if state.dry_run or timeout <= 0 or time.perf_counter() >= deadline:
+                break
+            if not self._sleep(0.3, state):
+                return
+        if match is None:
+            raise CommandExecutionError(
+                "未找到模板「%s」（最佳相似度 %.3f，阈值 %.2f，尝试 %d 次%s）"
+                % (ref, best_score if best_score is not None else 0.0,
+                   threshold, attempts, "，干跑不等待超时" if state.dry_run else ""))
+        x, y, score = match
+        h, w = template.shape[:2]
+        cx = x + w // 2 + int(cmd.get("offset_x", 0))
+        cy = y + h // 2 + int(cmd.get("offset_y", 0))
+        self._emit("image_match", summary="图像命中「%s」（相似度 %.3f）" % (ref, score),
+                   path=path, command_type="image",
+                   detail={"ref": ref, "score": score, "attempts": attempts,
+                           "x": x, "y": y, "center_x": cx, "center_y": cy,
+                           "simulated": state.dry_run})
+        if state.dry_run:
+            return
+        if cmd.get("action", "click") == "click":
+            self.input.click(cx, cy, cmd.get("button", "left"))
+        else:
+            self.input.move(cx, cy)
+
+    def _cmd_if(self, cmd, path, state, ox, oy):
+        ref, template = self._load_template_for(cmd)
+        hit, threshold, _region = self._match_template(cmd, template, state)
+        exists = hit[2] >= threshold
+        self._emit("condition", summary="条件判断「%s」：%s（相似度 %.3f）" % (
+            ref, "成立" if exists else "不成立", hit[2]),
+            path=path, command_type="if",
+            detail={"ref": ref, "score": hit[2], "threshold": threshold,
+                    "result": exists})
+        branch = "then" if exists else "else"
+        if state.stop_event.is_set():
+            return
+        self._exec_block(cmd.get(branch, []), tuple(path) + (branch,), state)
+
+    def _cmd_loop(self, cmd, path, state, ox, oy):
+        times = int(cmd.get("times", 1) or 0)
+        children = cmd.get("children", [])
+        if not isinstance(children, list):
+            raise CommandExecutionError("循环体不是列表")
+        record = {"total": times, "current": 0, "infinite": times == 0}
+        state.loop_stack.append(record)
+        try:
+            if times == 0:
+                while not state.stop_event.is_set():
+                    record["current"] += 1
+                    self._exec_block(children, tuple(path) + ("children",), state)
+                    if state.stop_event.is_set():
+                        return
+            else:
+                for i in range(1, times + 1):
+                    if state.stop_event.is_set():
+                        return
+                    record["current"] = i
+                    self._exec_block(children, tuple(path) + ("children",), state)
+                    if state.stop_event.is_set():
+                        return
+        finally:
+            state.loop_stack.pop()
+
+    # ------------------------------------------------------------ 录制事件
+    def _event_summary(self, ev):
+        kind = ev.get("type")
+        if kind == "click":
+            label = {"left": "左键", "right": "右键", "middle": "中键"}.get(
+                ev.get("button", "left"), "左键")
+            action = "按下" if ev.get("pressed") else "松开"
+            return "鼠标%s%s (%s, %s)" % (
+                label, action, ev.get("x", 0), ev.get("y", 0))
+        if kind == "key":
+            key = ev.get("char") or ev.get("name") or "按键"
+            return "键盘%s %s" % ("按下" if ev.get("pressed") else "松开", key)
+        if kind == "scroll":
+            return "滚轮滚动 (%s, %s)" % (ev.get("dx", 0), ev.get("dy", 0))
+        if kind == "text":
+            return "输入文本（脱敏，共 %d 个字符）" % len(str(ev.get("text", "")))
+        if kind == "move":
+            return "移动鼠标 (%s, %s)" % (ev.get("x", 0), ev.get("y", 0))
+        return "未知事件"
+
+    def _run_event_with_policy(self, ev, index, state):
+        kind = ev.get("type")
+        log_this = kind in ("click", "key", "scroll", "text")
+        summary = self._event_summary(ev)
+        state.current_path = ()
+        state.current_type = kind or ""
+        state.current_summary = summary
+        state.step_count = index + 1
+        if log_this:
+            self._emit("command_start", summary=summary,
+                       path=[], command_type=kind or "",
+                       detail={"step": index + 1, "event_index": index})
+        options = state.options
+        attempts = 1 + options.retry_count if options.failure_policy == "retry" else 1
+        started = time.perf_counter()
+        for attempt in range(1, attempts + 1):
+            if state.stop_event.is_set():
+                return
+            try:
+                self._dispatch_event(ev, state)
+                if log_this:
+                    detail = {"step": index + 1, "event_index": index}
+                    if state.dry_run:
+                        detail["simulated"] = True
+                    self._emit("command_end", status="ok", path=[],
+                               command_type=kind or "", summary=summary,
+                               elapsed_ms=(time.perf_counter() - started) * 1000,
+                               attempt=attempt, detail=detail)
+                return
+            except RunStoppedOnError:
+                raise
+            except Exception as exc:
+                if state.stop_event.is_set():
+                    return
+                message = "录制事件「%s」执行失败：%s" % (summary, exc)
+                if attempt < attempts:
+                    self._emit("retry", level="warning", summary="事件失败，准备重试",
+                               attempt=attempt, detail={"error": message})
+                    if not self._sleep(options.retry_delay, state):
+                        return
+                    continue
+                self._emit("error", level="error", summary="录制事件执行失败",
+                           status="error", attempt=attempt,
+                           elapsed_ms=(time.perf_counter() - started) * 1000,
+                           detail={"error": message, "event_index": index})
+                self._report_error(message)
+                if options.failure_policy == "continue":
+                    return
+                raise RunStoppedOnError(message)
+
+    def _dispatch_event(self, ev, state):
+        kind = ev.get("type")
+        if state.dry_run:
+            return
+        ox, oy = self._current_offset(state)
+        if kind == "move":
+            self.input.move(int(ev["x"]) + ox, int(ev["y"]) + oy)
+        elif kind == "click":
+            x = int(ev["x"]) + ox
+            y = int(ev["y"]) + oy
+            if ev.get("pressed"):
+                self.input.press_button(x, y, ev.get("button", "left"))
+            else:
+                self.input.release_button(x, y, ev.get("button", "left"))
+        elif kind == "scroll":
+            self.input.scroll(int(ev["x"]) + ox, int(ev["y"]) + oy,
+                              int(ev.get("dx", 0)), int(ev.get("dy", 0)))
+        elif kind == "key":
+            key = key_from_event(ev)
+            if key is None:
+                raise CommandExecutionError("无法还原录制按键事件")
+            if ev.get("pressed"):
+                self.input.press_key(key)
+            else:
+                self.input.release_key(key)
+        elif kind == "text":
+            self.input.type_text(str(ev.get("text", "")))
+        else:
+            raise CommandExecutionError("不支持的录制事件类型：%s" % kind)
+
+    def build_run_start_detail(self, state, binding_summary=""):
+        return {
+            "app_version": APP_VERSION,
+            "macro_id": state.macro_id,
+            "macro_name": state.macro_name,
+            "mode": state.options.mode,
+            "binding": binding_summary,
+            "options": state.options.to_log_dict(),
+            "total_commands": state.total_commands,
+        }

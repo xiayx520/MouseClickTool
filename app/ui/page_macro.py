@@ -18,10 +18,11 @@ HELP_TEXT = (
     "2. 在本页选中一条宏，按 F8 或点击「播放」即可回放。\n"
     "3. 通过「循环」下拉框可设置回放次数（或无限循环，按 F8 停止）。\n"
     "4. 点击「转脚本」可把录制的宏转换成可视化积木，在「脚本定制」页继续编辑。\n"
-    "5. 「导入 / 导出」用于在电脑之间分享宏文件（JSON 格式）。\n"
+    "5. 「导入 / 导出」使用 .ldq 项目包，内嵌模板图片，可在电脑之间完整迁移。\n"
     "6. 「定时」可在指定秒数后自动开始回放。\n"
     "7. 「窗口绑定」可让宏/脚本坐标跟随目标窗口移动；顶部「速度」和「暂停」\n"
-    "   用于调整回放速度或暂停/继续。"
+    "   用于调整回放速度或暂停/继续。\n"
+    "8. 「运行日志」可查看命令级运行事件、暂停原因与失败详情，并导出日志。"
 )
 
 
@@ -46,9 +47,6 @@ class MacroPage(tk.Frame):
         self.btn_bind = ToolButton(toolbar, "window", "窗口绑定",
                                    command=self._open_window_bind)
         self.btn_bind.pack(side="left", padx=theme.px(4))
-        self.bind_label = tk.Label(toolbar, text="", bg=WHITE,
-                                   fg=theme.COLORS["text_muted"], font=theme.font(9))
-        self.bind_label.pack(side="left", padx=(theme.px(2), 0))
 
         self.loop_box = make_combobox(toolbar, LOOP_OPTIONS, width=10, font_size=10)
         self.loop_box.set(LOOP_OPTIONS[0])
@@ -57,6 +55,16 @@ class MacroPage(tk.Frame):
                  font=theme.font(10)).pack(side="right", padx=(0, theme.px(6)))
         ToolButton(toolbar, "help", "使用帮助", command=self._help,
                    color=theme.COLORS["text_muted"]).pack(side="right", padx=theme.px(8))
+
+        subbar = tk.Frame(self, bg=WHITE)
+        subbar.pack(fill="x", padx=theme.px(PAD_X), pady=(theme.px(4), 0))
+        ToolButton(subbar, "timer", "运行日志",
+                   command=self.app.open_log_dialog).pack(side="left")
+        ToolButton(subbar, "export", "导出全部",
+                   command=self._export_all).pack(side="left", padx=theme.px(4))
+        self.bind_label = tk.Label(subbar, text="", bg=WHITE,
+                                   fg=theme.COLORS["text_muted"], font=theme.font(9))
+        self.bind_label.pack(side="right", padx=(theme.px(2), 0))
 
         # 列表区域
         self.list_area, self.list_inner = make_scroll_area(self)
@@ -226,33 +234,30 @@ class MacroPage(tk.Frame):
         self.app._select(3)
 
     def _import(self):
+        from .package_dialog import ImportPreviewDialog
         path = filedialog.askopenfilename(
-            title="导入宏", filetypes=[("宏文件", "*.json"), ("所有文件", "*.*")],
-            parent=self.app.root)
-        if not path:
-            return
-        imported = self.app.store.import_file(path)
-        if imported:
-            messagebox.showinfo("导入成功", "已导入 %d 条宏。" % len(imported),
-                                parent=self.app.root)
-        else:
-            messagebox.showwarning("导入失败", "文件中没有可用的宏数据。",
-                                   parent=self.app.root)
-        self.reload()
+            title="导入项目包或旧版 JSON", parent=self.app.root,
+            filetypes=[("连点器项目包", "*.ldq"), ("旧版 JSON", "*.json"),
+                       ("所有文件", "*.*")])
+        if path:
+            ImportPreviewDialog(self.app, path)
 
     def _export(self):
+        from .package_dialog import export_project
         macro = self._selected_macro()
         if not macro:
             messagebox.showinfo("导出宏", "请先选择一条宏。", parent=self.app.root)
             return
-        path = filedialog.asksaveasfilename(
-            title="导出宏", defaultextension=".json",
-            initialfile=macro.name + ".json",
-            filetypes=[("宏文件", "*.json")], parent=self.app.root)
-        if not path:
+        export_project(self.app, [macro], owner=macro.name)
+
+    def _export_all(self):
+        from .package_dialog import export_project
+        macros = list(self.app.store.macros)
+        if not macros:
+            messagebox.showinfo("导出全部", "当前没有可导出的宏或脚本。",
+                                parent=self.app.root)
             return
-        self.app.store.export_file(macro, path)
-        messagebox.showinfo("导出成功", "已导出到：\n" + path, parent=self.app.root)
+        export_project(self.app, macros, owner="全部宏与脚本")
 
     def _timer(self):
         macro = self._selected_macro()
